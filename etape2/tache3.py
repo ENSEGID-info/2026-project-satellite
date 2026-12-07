@@ -1,4 +1,5 @@
 #Leonie
+<<<<<<< HEAD
 """Projet Satellite - sous-groupe 2 : prétraitement et indices de végétation.
 
 Entrée (venant du sous-groupe 1) : pour chaque date, des GeoTIFF découpés sur
@@ -271,3 +272,8 @@ if __name__ == "__main__":
     ndvi = photo_NDVI(applique_masque(rouge, masque), applique_masque(pir, masque))
     ndwi = photo_NDWI(applique_masque(vert, masque), applique_masque(pir, masque))
     print(classe_pixel(ndvi, ndwi))  # attendu : [[1 2] [3 4]]
+=======
+def calculer_moyenne(donnees):
+    """Exemple : renvoie la moyenne d'une liste."""
+    return sum(donnees) / len(donnees)
+>>>>>>> origin/sous-equipe-2
