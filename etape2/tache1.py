@@ -17,24 +17,27 @@ from rasterio.warp import reproject, Resampling
 from skimage.filters import threshold_multiotsu
 
 CRS_CIBLE = "EPSG:2154"
-DOSSIER_ENTREES = "entrees"
-NODATA_INDICE = -9999.0
-NODATA_CLASSE = 255
+NODATA = np.nan
 
-BANDES = {
-    "landsat":   {"red": "red", "green": "green", "nir": "nir08", "qualite": "qa_pixel"},
-    "sentinel2": {"red": "red", "green": "green", "nir": "nir",   "qualite": "scl"},
+NOMS_BANDES = {
+    "red": ["red"],
+    "green": ["green"],
+    "nir": ["nir", "nir08"],
+    "qualite": ["qa_pixel", "scl"],
 }
+ORDRE_BANDES = ["red", "green", "nir", "qualite"]
+
 LANDSAT_BITS_INUTILISABLES = 0b111111
 SCL_INUTILISABLES = [0, 1, 3, 8, 9, 10, 11]
 DATE_DECALAGE_S2 = pd.Timestamp("2022-01-25")
 
 GAMME_COULEURS = {
     "seuil_eau": 0.0,
+    "seuil_artificiel": 0.10,
     "seuil_sol_nu": 0.25,
     "seuil_foret": 0.55,
-    "couleurs": {1: "royalblue", 2: "lightgray", 3: "yellowgreen", 4: "darkgreen"},
-    "noms": {1: "eau", 2: "roche et sol nu", 3: "végétation rase", 4: "forêt"},
+    "couleurs": {1: "royalblue", 2: "lightgray", 3: "yellowgreen", 4: "darkgreen", 5: "firebrick"},
+    "noms": {1: "eau", 2: "roche et sol nu", 3: "végétation rase", 4: "forêt", 5: "autres (sol artificialisé)"},
 }
 
 
@@ -47,20 +50,45 @@ def normaliser_satellite(texte):
     raise ValueError(f"Satellite non reconnu : {texte!r}")
 
 
-def trouver_bande(dossier, ident, nom):
-    for chemin in (dossier / ident / f"{nom}.tif", dossier / f"{ident}_{nom}.tif"):
-        if chemin.exists():
-            return chemin
-    for chemin in sorted(dossier.rglob("*.tif")):
-        mots = re.split(r"[_\-. ]", chemin.stem.lower())
-        if ident.lower() in str(chemin).lower() and nom.lower() in mots:
-            return chemin
-    raise FileNotFoundError(f"Bande {nom!r} introuvable pour {ident!r} dans {dossier}")
+def deduire_satellite(nom):
+    t = nom.lower()
+    if t.startswith(("landsat", "lc", "le", "lt", "lm")):
+        return "landsat"
+    if t.startswith(("sentinel", "s2")):
+        return "sentinel2"
+    raise ValueError(
+        f"Impossible de deviner le satellite d'après le nom {nom!r} : "
+        "renseigner SATELLITE ('landsat' ou 'sentinel2')"
+    )
 
 
-def lire_bande(chemin):
-    with rasterio.open(chemin) as src:
-        return src.read(1), src.transform, src.crs
+def deduire_date(nom):
+    m = re.search(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)", nom)
+    if m is None:
+        raise ValueError(
+            f"Impossible de trouver une date AAAAMMJJ dans le nom {nom!r} : "
+            "renseigner DATE (par exemple '2020-07-15')"
+        )
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+
+
+def lire_tif(chemin_tif):
+    with rasterio.open(chemin_tif) as src:
+        if src.count != 4:
+            raise ValueError(
+                f"{Path(chemin_tif).name} contient {src.count} bande(s) au lieu de 4 "
+                "(rouge, vert, proche infrarouge, qualité)"
+            )
+        descriptions = [(d or "").lower() for d in src.descriptions]
+        numeros = {}
+        for cle, noms in NOMS_BANDES.items():
+            for i, d in enumerate(descriptions):
+                if d in noms:
+                    numeros[cle] = i + 1
+        if len(numeros) != 4:
+            numeros = {cle: i + 1 for i, cle in enumerate(ORDRE_BANDES)}
+        bandes = {cle: src.read(n) for cle, n in numeros.items()}
+        return bandes, src.transform, src.crs
 
 
 def construire_grille(chemin_bassins, resolution=30.0):
@@ -85,18 +113,18 @@ def construire_grille(chemin_bassins, resolution=30.0):
     return {"forme": (hauteur, largeur), "transform": transform, "bassin": dans_bassin}
 
 
-def vers_grille(tableau, transform, crs, grille, methode, dtype, nodata):
+def vers_grille(tableau, transform, crs, grille, methode):
     hauteur, largeur = grille["forme"]
-    destination = np.full((hauteur, largeur), nodata, dtype=dtype)
+    destination = np.full((hauteur, largeur), NODATA, dtype="float32")
     reproject(
-        source=tableau.astype(dtype),
+        source=tableau.astype("float32"),
         destination=destination,
         src_transform=transform,
         src_crs=crs,
-        src_nodata=nodata,
+        src_nodata=NODATA,
         dst_transform=grille["transform"],
         dst_crs=CRS_CIBLE,
-        dst_nodata=nodata,
+        dst_nodata=NODATA,
         resampling=methode,
     )
     return destination
@@ -120,20 +148,20 @@ def indice_normalise(a, b):
     return res.astype("float32")
 
 
-def ecrire_raster(chemin, tableau, grille, dtype, nodata):
+def ecrire_raster(chemin, tableau, grille):
     profil = {
         "driver": "GTiff",
         "height": tableau.shape[0],
         "width": tableau.shape[1],
         "count": 1,
-        "dtype": dtype,
+        "dtype": "float32",
         "crs": CRS_CIBLE,
         "transform": grille["transform"],
-        "nodata": nodata,
+        "nodata": NODATA,
         "compress": "deflate",
     }
     with rasterio.open(chemin, "w", **profil) as dst:
-        dst.write(tableau.astype(dtype), 1)
+        dst.write(tableau.astype("float32"), 1)
 
 
 def seuils_otsu(p_NDVI, p_NDWI, seuil_eau=0.0):
@@ -147,29 +175,27 @@ def seuils_otsu(p_NDVI, p_NDWI, seuil_eau=0.0):
         return (np.nan, np.nan)
 
 
-def projete_raster(photo, satellite, date, grille, dossier=DOSSIER_ENTREES):
+def projete_raster(chemin_tif, satellite, date, grille):
     sat = normaliser_satellite(satellite)
     date = pd.to_datetime(date, utc=True).tz_localize(None)
-    noms = BANDES[sat]
     hauteur, largeur = grille["forme"]
-    dossier = Path(dossier)
 
     m_reflectance = Resampling.bilinear if sat == "landsat" else Resampling.average
     m_masque = Resampling.nearest if sat == "landsat" else Resampling.max
 
+    bandes, transform, crs = lire_tif(chemin_tif)
+
     raster = np.full((4, hauteur, largeur), np.nan, dtype="float32")
 
     for i, cle in enumerate(("red", "green", "nir")):
-        dn, transform, crs = lire_bande(trouver_bande(dossier, photo, noms[cle]))
-        raster[i] = vers_grille(reflectance(dn, sat, date), transform, crs, grille,
-                                m_reflectance, "float32", np.nan)
+        raster[i] = vers_grille(reflectance(bandes[cle], sat, date), transform, crs, grille, m_reflectance)
 
-    qualite, transform, crs = lire_bande(trouver_bande(dossier, photo, noms["qualite"]))
+    qualite = bandes["qualite"]
     if sat == "landsat":
         mauvais = ((qualite.astype("uint16") & LANDSAT_BITS_INUTILISABLES) != 0)
     else:
         mauvais = np.isin(qualite, SCL_INUTILISABLES)
-    mauvais = vers_grille(mauvais.astype("uint8"), transform, crs, grille, m_masque, "uint8", 255) != 0
+    mauvais = vers_grille(mauvais, transform, crs, grille, m_masque) != 0
 
     raster[3] = (mauvais | ~grille["bassin"]).astype("float32")
     return raster
@@ -195,13 +221,15 @@ def photo_NDWI(grille_masque):
 
 def classe_pixel(p_NDVI, p_NDWI, gamme_couleurs=GAMME_COULEURS):
     s_eau = gamme_couleurs["seuil_eau"]
+    s_art = gamme_couleurs["seuil_artificiel"]
     s_nu = gamme_couleurs["seuil_sol_nu"]
     s_foret = gamme_couleurs["seuil_foret"]
 
-    p_classes = np.full(p_NDVI.shape, NODATA_CLASSE, dtype="uint8")
+    p_classes = np.full(p_NDVI.shape, NODATA, dtype="float32")
     ok = np.isfinite(p_NDVI) & np.isfinite(p_NDWI)
 
-    p_classes[ok & (p_NDVI < s_nu)] = 2
+    p_classes[ok & (p_NDVI < s_art)] = 5
+    p_classes[ok & (p_NDVI >= s_art) & (p_NDVI < s_nu)] = 2
     p_classes[ok & (p_NDVI >= s_nu) & (p_NDVI < s_foret)] = 3
     p_classes[ok & (p_NDVI >= s_foret)] = 4
     p_classes[ok & (p_NDWI > s_eau)] = 1
@@ -227,6 +255,7 @@ def gener_histo(p_NDVI, p_NDWI, chemin="histogrammes.png", gamme_couleurs=None):
     axes[1].set_xlabel("NDWI")
 
     if gamme_couleurs is not None:
+        axes[0].axvline(gamme_couleurs["seuil_artificiel"], color="k", ls="-.", label="seuil artificialisé / sol nu")
         axes[0].axvline(gamme_couleurs["seuil_sol_nu"], color="k", label="seuil sol nu / végétation rase")
         axes[0].axvline(gamme_couleurs["seuil_foret"], color="k", ls="--", label="seuil végétation rase / forêt")
         axes[1].axvline(gamme_couleurs["seuil_eau"], color="k", label="seuil eau")
@@ -242,27 +271,32 @@ def gener_histo(p_NDVI, p_NDWI, chemin="histogrammes.png", gamme_couleurs=None):
     return chemin
 
 
-def traiter_image(photo, satellite, date, grille, gamme_couleurs, dossier_entrees, dossier_sortie):
-    raster = projete_raster(photo, satellite, date, grille, dossier_entrees)
+def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=None, date=None):
+    chemin_tif = Path(chemin_tif)
+    photo = chemin_tif.stem
+    if satellite is None:
+        satellite = deduire_satellite(photo)
+    if date is None:
+        date = deduire_date(photo)
+
+    raster = projete_raster(chemin_tif, satellite, date, grille)
     grille_masque = applique_masque(raster)
     p_NDVI = photo_NDVI(grille_masque)
     p_NDWI = photo_NDWI(grille_masque)
     p_classes = classe_pixel(p_NDVI, p_NDWI, gamme_couleurs)
 
-    nom = re.sub(r"[^\w.\-]", "_", str(photo))
+    nom = re.sub(r"[^\w.\-]", "_", photo)
     sortie = Path(dossier_sortie)
     for sous_dossier in ("ndvi", "ndwi", "classes", "histogrammes"):
         (sortie / sous_dossier).mkdir(parents=True, exist_ok=True)
 
-    ecrire_raster(sortie / "ndvi" / f"ndvi_{nom}.tif", np.where(np.isfinite(p_NDVI), p_NDVI, NODATA_INDICE),
-                  grille, "float32", NODATA_INDICE)
-    ecrire_raster(sortie / "ndwi" / f"ndwi_{nom}.tif", np.where(np.isfinite(p_NDWI), p_NDWI, NODATA_INDICE),
-                  grille, "float32", NODATA_INDICE)
-    ecrire_raster(sortie / "classes" / f"classes_{nom}.tif", p_classes, grille, "uint8", NODATA_CLASSE)
+    ecrire_raster(sortie / "ndvi" / f"ndvi_{nom}.tif", p_NDVI, grille)
+    ecrire_raster(sortie / "ndwi" / f"ndwi_{nom}.tif", p_NDWI, grille)
+    ecrire_raster(sortie / "classes" / f"classes_{nom}.tif", p_classes, grille)
     gener_histo(p_NDVI, p_NDWI, str(sortie / "histogrammes" / f"hist_{nom}.png"), gamme_couleurs)
 
     n_bassin = int(grille["bassin"].sum())
-    n_valide = int((p_classes != NODATA_CLASSE).sum())
+    n_valide = int(np.isfinite(p_classes).sum())
     bilan = {"identifiant": photo, "date": str(date), "satellite": satellite,
              "pct_pixels_utilisables": round(100 * n_valide / n_bassin, 2)}
     for code, nom_classe in gamme_couleurs["noms"].items():
@@ -270,17 +304,23 @@ def traiter_image(photo, satellite, date, grille, gamme_couleurs, dossier_entree
     return bilan
 
 
-def lancer(chemin_csv, dossier_entrees, chemin_bassins, dossier_sortie="sorties", resolution=30.0):
+def lancer(chemin_tif, chemin_bassins, dossier_sortie="sorties", resolution=30.0, satellite=None, date=None):
+    chemin_tif = Path(chemin_tif)
+    if chemin_tif.is_dir():
+        fichiers = sorted(chemin_tif.glob("*.tif"))
+    else:
+        fichiers = [chemin_tif]
+    if not fichiers:
+        raise FileNotFoundError(f"Aucun fichier .tif trouvé dans {chemin_tif}")
+
     grille = construire_grille(chemin_bassins, resolution)
-    images = pd.read_csv(chemin_csv)
     bilans = []
-    for _, ligne in images.iterrows():
+    for fichier in fichiers:
         try:
-            bilans.append(traiter_image(ligne["identifiant"], ligne["satellite"], ligne["date"],
-                                        grille, GAMME_COULEURS, dossier_entrees, dossier_sortie))
-            print("OK    ", ligne["identifiant"])
+            bilans.append(traiter_image(fichier, grille, GAMME_COULEURS, dossier_sortie, satellite, date))
+            print("OK    ", fichier.name)
         except Exception as e:
-            print("ERREUR", ligne["identifiant"], ":", e)
+            print("ERREUR", fichier.name, ":", e)
     if bilans:
         tableau = pd.DataFrame(bilans)
         Path(dossier_sortie).mkdir(parents=True, exist_ok=True)
@@ -288,11 +328,11 @@ def lancer(chemin_csv, dossier_entrees, chemin_bassins, dossier_sortie="sorties"
         return tableau
 
 
-CHEMIN_CSV = "tableau_images.csv"
-DOSSIER_ENTREES_IMAGES = "entrees"
+CHEMIN_TIF = "image.tif"
 CHEMIN_BASSINS = "bassins.gpkg"
 DOSSIER_SORTIE = "sorties"
+SATELLITE = None
+DATE = None
 
-bilan = lancer(CHEMIN_CSV, DOSSIER_ENTREES_IMAGES, CHEMIN_BASSINS, DOSSIER_SORTIE)
+bilan = lancer(CHEMIN_TIF, CHEMIN_BASSINS, DOSSIER_SORTIE, satellite=SATELLITE, date=DATE)
 bilan
- 
