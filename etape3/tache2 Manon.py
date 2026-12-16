@@ -1,4 +1,197 @@
+# programme 3 de cartes de changement 
+import geopandas as gpd
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
+import rasterio
+from rasterio.features import geometry_mask
 
+# =====================================================================
+# 1. CHEMINS DES FICHIERS D'ENTRÉE (À MODIFIER SELON VOTRE DOSSIER)
+# =====================================================================
+shp_path = r"H:\TD_info\donnees\bassin_versant\bassins_versants.shp"
+tif_ancien_path = r"H:\TD_info\donnees\donnees_fausses\sorties_SG2\1985_haute_soule_classes.tif"
+tif_nouveau_path = r"H:\TD_info\donnees\donnees_fausses\sorties_SG2\2023_haute_soule_classes.tif"
+
+# =====================================================================
+# 2. CORRESPONDANCE DES CLASSES EN ENTRÉE (DONNÉES 1 BANDE / 1D PAR PIXEL)
+# Remplacez les valeurs ci-dessous par les codes présents dans vos .tif
+# =====================================================================
+CODES_CLASSES = {
+    "eau": 1,
+    "roche_sol_nu": 2,
+    "vegetation_rase": 3,
+    "foret": 4,
+    "autres": 5,
+}
+
+CLASSES_CHANGEMENT = ["foret", "vegetation_rase", "roche_sol_nu"]
+
+# =====================================================================
+# 3. COULEURS RGB DE LA CARTE DE CHANGEMENT GÉNÉRÉE
+# =====================================================================
+COULEUR_STABLE = np.array([0, 0, 255], dtype=np.uint8)      # Bleu
+COULEUR_PERTE = np.array([255, 0, 0], dtype=np.uint8)       # Rouge
+COULEUR_GAIN = np.array([0, 255, 0], dtype=np.uint8)        # Vert
+COULEUR_BLANC = np.array([255, 255, 255], dtype=np.uint8)  # Blanc (NaN dans BV et autres pixels valides)
+COULEUR_HORS_BV = np.array([128, 128, 128], dtype=np.uint8) # Gris (hors BV)
+
+
+def lire_bande_et_masque_nan(path_tif):
+    """Lit un raster TIF à 1 bande (2D spatial) et détecte les pixels NaN / NoData."""
+    with rasterio.open(path_tif) as src:
+        if src.count != 1:
+            raise ValueError(
+                f"Le fichier {path_tif} contient {src.count} bandes (1 bande attendue)."
+            )
+        # Lecture de la première bande -> tableau 2D (hauteur, largeur)
+        data = src.read(1)
+        nodata = src.nodata
+        transform = src.transform
+        crs = src.crs
+        height, width = src.height, src.width
+
+        if np.issubdtype(data.dtype, np.floating):
+            nan_mask = np.isnan(data)
+        else:
+            nan_mask = np.zeros((height, width), dtype=bool)
+
+        if nodata is not None:
+            if isinstance(nodata, float) and np.isnan(nodata):
+                nan_mask |= np.isnan(data)
+            else:
+                nan_mask |= (data == nodata)
+
+    return data, nan_mask, transform, crs, (height, width)
+
+
+def identifier_classe_grille_1d(data_2d, nan_mask, codes_dict):
+    """Associe chaque pixel (i, j) d'une grille 1-bande à son nom de classe ou 'nan'/'inconnu'."""
+    labels = np.full(data_2d.shape, "inconnu", dtype=object)
+    for nom_classe, code_val in codes_dict.items():
+        match = (~nan_mask) & (data_2d == code_val)
+        labels[match] = nom_classe
+    labels[nan_mask] = "nan"
+    return labels
+
+
+# =====================================================================
+# 4. CHARGEMENT DES DONNÉES ET IDENTIFICATION DES CLASSES
+# =====================================================================
+data_ancien, nan_ancien, transform, crs, shape_hw = lire_bande_et_masque_nan(
+    tif_ancien_path
+)
+data_nouveau, nan_nouveau, _, crs_nouv, shape_nouv = lire_bande_et_masque_nan(
+    tif_nouveau_path
+)
+
+if shape_hw != shape_nouv:
+    raise ValueError(
+        "Les grilles ancienne et nouvelle n'ont pas les mêmes dimensions !"
+    )
+
+gdf_bv = gpd.read_file(shp_path)
+if crs is not None and gdf_bv.crs != crs:
+    gdf_bv = gdf_bv.to_crs(crs)
+
+dans_bv = ~geometry_mask(
+    geometries=gdf_bv.geometry,
+    out_shape=shape_hw,
+    transform=transform,
+    invert=False,
+)
+
+# Identification explicite de la classe de chaque pixel (i, j)
+classe_ancien = identifier_classe_grille_1d(
+    data_ancien, nan_ancien, CODES_CLASSES
+)
+classe_nouveau = identifier_classe_grille_1d(
+    data_nouveau, nan_nouveau, CODES_CLASSES
+)
+
+# Classes valides explicites (incluant 'eau' et 'autres')
+classes_valides = set(CODES_CLASSES.keys())
+est_valide_ancien = np.isin(classe_ancien, list(classes_valides))
+est_valide_nouveau = np.isin(classe_nouveau, list(classes_valides))
+valide_both = est_valide_ancien & est_valide_nouveau
+
+# =====================================================================
+# 5. GÉNÉRATION ET AFFICHAGE DES CARTES DE CHANGEMENT (ONGLET PLOTS)
+# =====================================================================
+cartes_changement = {}
+transitions_detaillees = {}
+
+for classe_cible in CLASSES_CHANGEMENT:
+    # Initialisation en blanc pour les pixels du BV non concernés par bleu/rouge/vert ou NaN
+    grille_change = np.broadcast_to(
+        COULEUR_BLANC, (shape_hw[0], shape_hw[1], 3)
+    ).copy()
+
+    # 1) Hors du bassin versant -> Gris
+    grille_change[~dans_bv] = COULEUR_HORS_BV
+
+    # 2) Dans le BV mais NaN (ou non-classe) sur l'ancienne et/ou la nouvelle -> Blanc
+    nan_dans_bv = dans_bv & (~valide_both)
+    grille_change[nan_dans_bv] = COULEUR_BLANC
+
+    # 3) Dans le BV et valide (incluant 'eau' et 'autres') sur les deux grilles
+    dans_bv_valide = dans_bv & valide_both
+    anc_cible = dans_bv_valide & (classe_ancien == classe_cible)
+    nouv_cible = dans_bv_valide & (classe_nouveau == classe_cible)
+
+    # Stable : classe_cible sur l'ancienne ET la nouvelle
+    mask_stable = anc_cible & nouv_cible
+
+    # Perte : classe_cible sur l'ancienne, et une autre classe valide sur la nouvelle
+    mask_perte = anc_cible & (~nouv_cible)
+
+    # Gain : une autre classe valide sur l'ancienne, et classe_cible sur la nouvelle
+    mask_gain = (~anc_cible) & nouv_cible
+
+    grille_change[mask_stable] = COULEUR_STABLE
+    grille_change[mask_perte] = COULEUR_PERTE
+    grille_change[mask_gain] = COULEUR_GAIN
+
+    cartes_changement[classe_cible] = grille_change
+
+    # Suivi détaillé des transitions impliquant 'eau' et 'autres' dans le BV
+    transitions_detaillees[classe_cible] = {
+        "perte_vers_eau": int(
+            np.sum(mask_perte & (classe_nouveau == "eau"))
+        ),
+        "perte_vers_autres": int(
+            np.sum(mask_perte & (classe_nouveau == "autres"))
+        ),
+        "gain_depuis_eau": int(
+            np.sum(mask_gain & (classe_ancien == "eau"))
+        ),
+        "gain_depuis_autres": int(
+            np.sum(mask_gain & (classe_ancien == "autres"))
+        ),
+    }
+
+    # Affichage dans l'onglet Plots de Spyder avec légende
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.imshow(grille_change)
+    ax.set_title(f"Carte de changement - {classe_cible}")
+    ax.set_xlabel("Colonne (j)")
+    ax.set_ylabel("Ligne (i)")
+
+    legende = [
+        mpatches.Patch(color=COULEUR_STABLE / 255.0, label="Stable (Bleu)"),
+        mpatches.Patch(color=COULEUR_PERTE / 255.0, label="Perte (Rouge)"),
+        mpatches.Patch(color=COULEUR_GAIN / 255.0, label="Gain (Vert)"),
+        mpatches.Patch(
+            color=COULEUR_BLANC / 255.0, label="NaN / Autres dans BV (Blanc)"
+        ),
+        mpatches.Patch(color=COULEUR_HORS_BV / 255.0, label="Hors BV (Gris)"),
+    ]
+    ax.legend(handles=legende, loc="upper right", fontsize=8, framealpha=0.9)
+    plt.tight_layout()
+    plt.show()
+
+    print(f"--- {classe_cible} ---")
+    print(transitions_detaillees[classe_cible])
 ##
 #Matrice de confusion
 ##
@@ -139,3 +332,208 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
+# Programme 5 du graphique de l'evolution de NDVI avec les évenement 
+
+import glob
+import os
+import re
+import geopandas as gpd
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import rasterio
+from scipy.ndimage import uniform_filter
+
+# =====================================================================
+# 1. PARAMÈTRES À ADAPTER
+# =====================================================================
+dossier_tif = r"chemin/vers/dossier_ndvi"
+shp_paths = [
+    r"chemin/vers/evenements_1.shp",
+    r"chemin/vers/evenements_2.shp",
+]
+
+ANNEE_DEBUT = 1984
+ANNEE_FIN = 2024
+COLONNE_ANNEE_SHP = "annee"
+TAILLE_FENETRE = 5
+MAX_COURBES_AFFICHEES = 20
+
+
+def extraire_annee(nom_fichier):
+  """Extrait une année entre 1984 et 2024 depuis le nom d'un fichier .tif."""
+  matches = re.findall(r"(19\d{2}|20\d{2})", nom_fichier)
+  for m in matches:
+    yr = int(m)
+    if ANNEE_DEBUT <= yr <= ANNEE_FIN:
+      return yr
+  return None
+
+
+def lire_ndvi_et_moyenne_voisinage(path_tif, taille_fenetre=5):
+  """Lit un raster NDVI et calcule la moyenne locale en ignorant les NaN/NoData."""
+  with rasterio.open(path_tif) as src:
+    arr = src.read(1).astype(np.float64)
+    nodata = src.nodata
+    transform = src.transform
+    crs = src.crs
+
+    mask_invalid = ~np.isfinite(arr)
+    if nodata is not None and np.isfinite(nodata):
+      mask_invalid |= np.isclose(arr, nodata)
+
+    arr_clean = np.where(mask_invalid, np.nan, arr)
+
+    valides = (~np.isnan(arr_clean)).astype(np.float64)
+    somme_valides = uniform_filter(
+        np.where(np.isnan(arr_clean), 0.0, arr_clean),
+        size=taille_fenetre,
+        mode="nearest",
+    )
+    compte_valides = uniform_filter(
+        valides, size=taille_fenetre, mode="nearest"
+    )
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+      moy_locale = np.where(
+          compte_valides > 0, somme_valides / compte_valides, np.nan
+      )
+
+  return moy_locale, transform, crs
+
+
+# =====================================================================
+# 2. CHARGEMENT DES GRILLES NDVI (1984 -> 2024)
+# =====================================================================
+fichiers_tif = sorted(glob.glob(os.path.join(dossier_tif, "*.tif")))
+ndvi_par_annee = {}
+transform_ref = None
+crs_ref = None
+shape_ref = None
+
+for f in fichiers_tif:
+  yr = extraire_annee(os.path.basename(f))
+  if yr is not None:
+    moy_loc, tr, crs = lire_ndvi_et_moyenne_voisinage(
+        f, taille_fenetre=TAILLE_FENETRE
+    )
+    if shape_ref is None:
+      shape_ref = moy_loc.shape
+      transform_ref = tr
+      crs_ref = crs
+    elif moy_loc.shape != shape_ref:
+      raise ValueError(f"Dimension incompatible pour {f} : {moy_loc.shape}")
+    ndvi_par_annee[yr] = moy_loc
+
+annees_dispo = [
+    y for y in range(ANNEE_DEBUT, ANNEE_FIN + 1) if y in ndvi_par_annee
+]
+if not annees_dispo:
+  raise RuntimeError(
+      "Aucun fichier .tif correspondant à 1984-2024 n'a été trouvé."
+  )
+
+annees_arr = np.array(annees_dispo)
+cube_ndvi = np.stack([ndvi_par_annee[y] for y in annees_dispo], axis=0)
+annee_to_idx = {y: idx for idx, y in enumerate(annees_dispo)}
+
+# =====================================================================
+# 3. CHARGEMENT DES 2 SHAPEFILES (LAMBERT 93) ET ASSOCIATION AUX PIXELS
+# =====================================================================
+gdfs = []
+for p in shp_paths:
+  gdf = gpd.read_file(p)
+  if gdf.crs is None:
+    gdf = gdf.set_crs(epsg=2154)
+  elif crs_ref is not None and gdf.crs != crs_ref:
+    gdf = gdf.to_crs(crs_ref)
+  gdfs.append(gdf)
+
+gdf_events = gpd.GeoDataFrame(
+    pd.concat(gdfs, ignore_index=True) if len(gdfs) > 1 else gdfs[0],
+    crs=gdfs[0].crs,
+)
+
+evenements_par_pixel = {}
+
+for _, row_shp in gdf_events.iterrows():
+  geom = row_shp.geometry
+  if geom is None or geom.is_empty:
+    continue
+
+  yr_event = int(row_shp[COLONNE_ANNEE_SHP])
+  if yr_event not in annee_to_idx:
+    continue
+
+  pt = geom if geom.geom_type == "Point" else geom.centroid
+  col, row = ~transform_ref * (pt.x, pt.y)
+  r_idx, c_idx = int(np.floor(row)), int(np.floor(col))
+
+  if 0 <= r_idx < shape_ref[0] and 0 <= c_idx < shape_ref[1]:
+    evenements_par_pixel.setdefault((r_idx, c_idx), []).append(yr_event)
+
+for pix in evenements_par_pixel:
+  evenements_par_pixel[pix] = sorted(set(evenements_par_pixel[pix]))
+
+print(
+    "Nombre de pixels uniques ayant subi >= 1 événement :"
+    f" {len(evenements_par_pixel)}"
+)
+
+# =====================================================================
+# 4. TRACÉ DES COURBES DANS SPYDER (ONGLET PLOTS)
+# =====================================================================
+fig, ax = plt.subplots(figsize=(11, 6))
+
+pixels_tries = sorted(evenements_par_pixel.keys())[:MAX_COURBES_AFFICHEES]
+
+for r_idx, c_idx in pixels_tries:
+  serie_ndvi = cube_ndvi[:, r_idx, c_idx]
+  valide = np.isfinite(serie_ndvi)
+
+  if not np.any(valide):
+    continue
+
+  label_pix = f"Pixel ({r_idx}, {c_idx})"
+
+  # Relie directement chaque valeur valide à la prochaine valeur valide
+  (ligne,) = ax.plot(
+      annees_arr[valide],
+      serie_ndvi[valide],
+      linewidth=1.6,
+      label=label_pix,
+  )
+  couleur_courbe = ligne.get_color()
+
+  # Points marquant chaque année d'événement sur la courbe
+  annees_ev = [
+      y for y in evenements_par_pixel[(r_idx, c_idx)] if y in annee_to_idx
+  ]
+  if annees_ev:
+    # Si l'année de l'événement est NaN, on interpole linéairement entre les valeurs valides voisines
+    # pour placer le point sur la ligne prolongée
+    val_ev = np.interp(annees_ev, annees_arr[valide], serie_ndvi[valide])
+    ax.scatter(
+        annees_ev,
+        val_ev,
+        color=couleur_courbe,
+        s=55,
+        zorder=5,
+        edgecolors="black",
+        linewidths=0.7,
+    )
+
+ax.set_title(
+    "Évolution de la moyenne locale du NDVI (1984–2024) et dates d'événements"
+)
+ax.set_xlabel("Année")
+ax.set_ylabel("Moyenne NDVI (voisinage)")
+ax.set_xlim(ANNEE_DEBUT, ANNEE_FIN)
+ax.grid(True, linestyle="--", alpha=0.4)
+
+if len(pixels_tries) <= 15:
+  ax.legend(loc="best", fontsize=8)
+
+plt.tight_layout()
+plt.show()
