@@ -1,7 +1,10 @@
-#Océane                     
-# Sous-groupe 2 - Prétraitement et indices de végétation (version corrigée)
+#Leonie (code du sous-groupe 2 d'Océane, adapté aux fichiers réels du sous-groupe 1)
+# Sous-groupe 2 - Prétraitement et indices de végétation
 #
-# Deux formats d'entrée sont acceptés :
+# Trois formats d'entrée sont acceptés :
+#  C) fichiers réels du SG1 : <AAAA>_<bassin>.tif (ex. 1984_Ossau_Oloron.tif), 4 bandes float32
+#       red, green, nir08, masque ; valeurs BRUTES Landsat (pas de réflectance) ; masque : 1 = utilisable,
+#       NaN = inutilisable ; seule l'année est connue (pas la date) ; satellite : Landsat (30 m, bande nir08)
 #  A) format "réflectance" (données fausses / sorties SG1 de test) :
 #       FAUX_LT05_19850720_ossau_reflectance.tif  (plusieurs bandes déjà en réflectance 0-1,
 #                                                  noms de bandes du type "SR_B3 (rouge)")
@@ -44,6 +47,7 @@ MOTS_BANDES = {
     "nir": ("pir", "nir"),
 }
 
+DN_INVALIDE = 65535                     # valeur brute de remplissage / saturation : pas de vraie mesure
 LANDSAT_BITS_INUTILISABLES = 0b111111   # vide, nuage dilaté, cirrus, nuage, ombre, neige
 SCL_INUTILISABLES = [0, 1, 3, 8, 9, 10, 11]
 DATE_DECALAGE_S2 = pd.Timestamp("2022-01-25")
@@ -53,8 +57,9 @@ GAMME_COULEURS = {
     "seuil_eau": 0.0,        # NDWI > seuil  -> eau
     "seuil_sol_nu": 0.25,    # NDVI < seuil  -> roche et sol nu
     "seuil_foret": 0.55,     # NDVI >= seuil -> forêt
-    "couleurs": {1: "royalblue", 2: "lightgray", 3: "yellowgreen", 4: "darkgreen"},
-    "noms": {1: "eau", 2: "roche et sol nu", 3: "végétation rase", 4: "forêt"},
+    "seuil_artificiel": 0.10,
+    "couleurs": {1: "royalblue", 2: "lightgray", 3: "yellowgreen", 4: "darkgreen", 5:"firebrick"},
+    "noms": {1: "eau", 2: "roche et sol nu", 3: "végétation rase", 4: "forêt", 5: "autres (artificialisé)"},
 }
 
 
@@ -148,6 +153,31 @@ def lire_tif(chemin_tif):
         return bandes, src.transform, src.crs
 
 
+def lire_tif_sg1(chemin_tif):
+    """Format C : fichier réel du SG1, 4 bandes (red, green, nir08, masque), valeurs brutes."""
+    with rasterio.open(chemin_tif) as src:
+        if src.count != 4:
+            raise ValueError(f"{Path(chemin_tif).name} contient {src.count} bande(s) au lieu de 4 "
+                             "(red, green, nir08, masque)")
+        descriptions = [(d or "").lower() for d in src.descriptions]
+        noms = {"red": ("red",), "green": ("green",), "nir": ("nir", "nir08"), "masque": ("masque",)}
+        numeros = {}
+        for cle, mots in noms.items():
+            for i, d in enumerate(descriptions):
+                if d in mots:
+                    numeros[cle] = i + 1
+        if len(numeros) != 4:                       # descriptions absentes : on suppose l'ordre red, green, nir, masque
+            numeros = {cle: i + 1 for i, cle in enumerate(("red", "green", "nir", "masque"))}
+        bandes = {cle: src.read(n).astype("float32") for cle, n in numeros.items()}
+        return bandes, src.transform, src.crs
+
+
+def lire_images_retenues(chemin_csv):
+    """Tableau du SG1 (images_retenues.csv, séparateur ";") -> dictionnaire {année: ligne du tableau}."""
+    t = pd.read_csv(chemin_csv, sep=";")
+    return {int(r["annee"]): r for _, r in t.iterrows()}
+
+
 # ----------------------------------------------------------------------------
 # Grille commune en Lambert 93
 # ----------------------------------------------------------------------------
@@ -193,8 +223,22 @@ def construire_grille_depuis_images(chemins_tif, resolution=30.0):
     return _grille(xmin, ymin, xmax, ymax, resolution)
 
 
+def estimer_bassin(chemins, grille):
+    """Sans fichier de bassins (format C) : le bassin = pixels où la bande rouge existe dans au moins
+    la moitié des images de la vallée. Évite de compter les trous d'une image (nuages, rayures de
+    Landsat 7) comme "hors du bassin". Un vrai fichier de contours (CHEMIN_BASSINS) reste plus précis."""
+    compte = np.zeros(grille["forme"], dtype="float32")
+    for chemin in chemins:
+        bandes, transform, crs = lire_tif_sg1(chemin)
+        compte += np.isfinite(vers_grille(bandes["red"], transform, crs, grille, Resampling.nearest))
+    grille["bassin"] = compte >= len(chemins) / 2
+
+
 def nom_vallee(chemin):
     m = re.search(r"\d{8}_(.+)_reflectance$", Path(chemin).stem)
+    if m:
+        return m.group(1)
+    m = re.match(r"^\d{4}_(.+)$", Path(chemin).stem)      # format C : <AAAA>_<bassin>
     return m.group(1) if m else "toutes"
 
 
@@ -226,7 +270,7 @@ def reflectance(dn, satellite, date):
     else:
         decalage = -1000.0 if date >= DATE_DECALAGE_S2 else 0.0
         refl = (dn + decalage) / 10000.0
-    refl[dn == 0] = np.nan
+    refl[(dn == 0) | (dn >= DN_INVALIDE)] = np.nan     # 0 et 65535 : pas de vraie mesure
     return np.clip(refl, 0.0, 1.0)
 
 
@@ -277,6 +321,7 @@ def classe_pixel(p_NDVI, p_NDWI, gamme_couleurs=GAMME_COULEURS):
     s_eau = gamme_couleurs["seuil_eau"]
     s_nu = gamme_couleurs["seuil_sol_nu"]
     s_foret = gamme_couleurs["seuil_foret"]
+    s_art = gamme_couleurs["seuil_artificiel"]
 
     p_classes = np.full(p_NDVI.shape, NODATA_CLASSES, dtype="uint8")
     ok = np.isfinite(p_NDVI) & np.isfinite(p_NDWI)
@@ -284,6 +329,7 @@ def classe_pixel(p_NDVI, p_NDWI, gamme_couleurs=GAMME_COULEURS):
     p_classes[ok & (p_NDVI < s_nu)] = 2
     p_classes[ok & (p_NDVI >= s_nu) & (p_NDVI < s_foret)] = 3
     p_classes[ok & (p_NDVI >= s_foret)] = 4
+    p_classes[ok & (p_NDVI < s_art)] = 5      # artificiel : avant l'eau, pour ne pas écraser l'eau
     p_classes[ok & (p_NDWI > s_eau)] = 1      # l'eau l'emporte
     return p_classes
 
@@ -340,6 +386,7 @@ def gener_histo(p_NDVI, p_NDWI, chemin="histogrammes.png", gamme_couleurs=None):
         axes[0].axvline(gamme_couleurs["seuil_sol_nu"], color="k", label="seuil sol nu / végétation rase")
         axes[0].axvline(gamme_couleurs["seuil_foret"], color="k", ls="--", label="seuil végétation rase / forêt")
         axes[1].axvline(gamme_couleurs["seuil_eau"], color="k", label="seuil eau")
+        axes[0].axvline(gamme_couleurs["seuil_artificiel"], color="k", ls="-.", label="seuil artificialisé / sol nu")
         for i, s in enumerate(seuils_otsu(p_NDVI, p_NDWI, gamme_couleurs["seuil_eau"])):
             if np.isfinite(s):
                 axes[0].axvline(s, color="red", ls=":", label="Otsu (automatique)" if i == 0 else None)
@@ -355,14 +402,30 @@ def gener_histo(p_NDVI, p_NDWI, chemin="histogrammes.png", gamme_couleurs=None):
 # ----------------------------------------------------------------------------
 # Traitement d'une image
 # ----------------------------------------------------------------------------
-def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=None, date=None):
+def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=None, date=None, infos=None):
     chemin_tif = Path(chemin_tif)
     photo = chemin_tif.stem
-    sat = normaliser_satellite(satellite) if satellite else deduire_satellite(photo)
-    date = date if date else deduire_date(photo)
-    d = pd.to_datetime(date, utc=True).tz_localize(None)
-
+    identifiant = photo
     m = re.search(r"\d{8}_(.+)_reflectance$", photo)
+    m_sg1 = None if m else re.match(r"^(\d{4})_(.+)$", photo)    # format C : <AAAA>_<bassin>
+    if m_sg1:                                       # seule l'année est connue
+        annee = int(m_sg1.group(1))
+        info = infos.get(annee) if infos else None            # ligne du tableau images_retenues.csv, si fourni
+        if info is not None:                                  # date exacte, satellite et identifiant donnés par le SG1
+            date_txt = str(info["date"])
+            d = pd.Timestamp(date_txt)
+            sat = normaliser_satellite(satellite or info["satellite"])
+            identifiant = str(info["id"])
+        else:                                                 # seule l'année est connue
+            sat = normaliser_satellite(satellite) if satellite else "landsat"   # fichiers du SG1 : Landsat 30 m (bande nir08)
+            d = pd.Timestamp(year=annee, month=7, day=1)
+            date_txt = str(annee)
+    else:
+        sat = normaliser_satellite(satellite) if satellite else deduire_satellite(photo)
+        date = date if date else deduire_date(photo)
+        d = pd.to_datetime(date, utc=True).tz_localize(None)
+        date_txt = d.strftime("%Y-%m-%d")
+
     if m:                                           # format A (réflectance + masque séparé)
         vallee = m.group(1)
         refl, transform, crs = lire_reflectance(chemin_tif)
@@ -371,6 +434,11 @@ def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=
             raise FileNotFoundError(f"Masque introuvable : {chemin_masque.name}")
         mauvais_src = lire_masque(chemin_masque, refl["red"].shape)
         nom = f"{d.year}_{vallee}"
+    elif m_sg1:                                     # format C (fichiers réels du SG1)
+        bandes, transform, crs = lire_tif_sg1(chemin_tif)
+        refl = {cle: reflectance(bandes[cle], sat, d) for cle in ("red", "green", "nir")}
+        mauvais_src = ~(bandes["masque"] == 1)      # 1 = utilisable ; NaN (ou autre) = inutilisable
+        nom = photo
     else:                                           # format B (4 bandes brutes)
         bandes, transform, crs = lire_tif(chemin_tif)
         refl = {cle: reflectance(bandes[cle], sat, d) for cle in ("red", "green", "nir")}
@@ -394,9 +462,12 @@ def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=
     ecrire_raster(sortie / f"{nom}_classes.tif", p_classes, grille, dtype="uint8", nodata=NODATA_CLASSES)
     gener_histo(p_NDVI, p_NDWI, str(sortie / "histogrammes" / f"hist_{nom}.png"), gamme_couleurs)
 
-    n_bassin = int(grille["bassin"].sum())
+    if grille["bassin"].all():                      # pas de fichier de bassins : le bassin = pixels où l'image a des valeurs
+        n_bassin = int(np.isfinite(raster[0]).sum())
+    else:
+        n_bassin = int(grille["bassin"].sum())
     n_valide = int((p_classes != NODATA_CLASSES).sum())
-    bilan = {"identifiant": photo, "date": d.strftime("%Y-%m-%d"), "satellite": sat,
+    bilan = {"identifiant": identifiant, "date": date_txt, "satellite": sat,
              "pct_pixels_utilisables": round(100 * n_valide / n_bassin, 2)}
     for code, nom_classe in gamme_couleurs["noms"].items():
         bilan[f"pct_{nom_classe}"] = round(100 * float((p_classes == code).sum()) / max(n_valide, 1), 2)
@@ -404,7 +475,8 @@ def traiter_image(chemin_tif, grille, gamme_couleurs, dossier_sortie, satellite=
 
 
 def lancer(chemin_tif, chemin_bassins=None, dossier_sortie="sorties", resolution=30.0,
-           satellite=None, date=None):
+           satellite=None, date=None, chemin_csv=None):
+    infos = lire_images_retenues(chemin_csv) if chemin_csv else None
     chemin_tif = Path(chemin_tif)
     if not chemin_tif.exists():
         raise FileNotFoundError(
@@ -429,14 +501,16 @@ def lancer(chemin_tif, chemin_bassins=None, dossier_sortie="sorties", resolution
         # une grille par vallée, commune à toutes les dates de cette vallée
         grilles = {}
         for v in sorted({nom_vallee(f) for f in fichiers}):
-            grilles[v] = construire_grille_depuis_images(
-                [f for f in fichiers if nom_vallee(f) == v], resolution)
+            fichiers_v = [f for f in fichiers if nom_vallee(f) == v]
+            grilles[v] = construire_grille_depuis_images(fichiers_v, resolution)
+            if all(re.match(r"^\d{4}_", f.stem) for f in fichiers_v):        # format C
+                estimer_bassin(fichiers_v, grilles[v])
 
     bilans = []
     for fichier in fichiers:
         try:
             bilans.append(traiter_image(fichier, grilles[nom_vallee(fichier)], GAMME_COULEURS,
-                                        dossier_sortie, satellite, date))
+                                        dossier_sortie, satellite, date, infos))
             print("OK    ", fichier.name)
         except Exception as e:
             print("ERREUR", fichier.name, ":", e)
@@ -450,13 +524,72 @@ def lancer(chemin_tif, chemin_bassins=None, dossier_sortie="sorties", resolution
 if __name__ == "__main__":
     # --- à adapter ---
     # Chemin COMPLET du dossier extrait (clic droit sur le dossier > "Copier le chemin")
-    CHEMIN_TIF = r"H:\TD_info\donnees\donnees_fausses\sorties_SG1"
+    CHEMIN_TIF = r"H:\maths\info\sorties_test"
     CHEMIN_BASSINS = None                                   # ex. "bassins.gpkg" ; None = grille déduite de l'image
-    DOSSIER_SORTIE = "H:\TD_info\donnees\donnees_calculees\sorties_SG2"
+    DOSSIER_SORTIE = r"H:\TD_info\donnees\donnees_calculees\sorties_SG2"
+    CHEMIN_CSV = r"H:\maths\info\sorties_test\images_retenues.csv"   # le chemin complet du tableau  # tableau du SG1, ex. r"H:\TD_info\donnees\images_retenues.csv" ; None = on ne connaît que l'année
     SATELLITE = None   # None = déduit du nom (LT05, LC08, S2A...)
     DATE = None        # None = déduite du nom (AAAAMMJJ)
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", None)
-    bilan = lancer(CHEMIN_TIF, CHEMIN_BASSINS, DOSSIER_SORTIE, satellite=SATELLITE, date=DATE)
+    bilan = lancer(CHEMIN_TIF, CHEMIN_BASSINS, DOSSIER_SORTIE, satellite=SATELLITE, date=DATE, chemin_csv=CHEMIN_CSV)
     print(bilan)
+    # Cartes en couleur des classes (une image PNG par fichier *_classes.tif)
+    # Léonie - sous-groupe 2
+    from pathlib import Path
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")          # enlever cette ligne si on veut voir les images dans Spyder
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    import rasterio
+
+    DOSSIER_SORTIE = r"H:\TD_info\donnees\donnees_calculees\sorties_SG2"   # le même dossier que dans tache3.py
+
+    COULEURS = ["white", "blue", "sienna", "yellowgreen", "darkgreen", "firebrick"]   # 0,1,2,3,4,5
+    NOMS = ["sans donnée", "eau", "roche / sol nu", "végétation rase", "forêt", "artificiel"]
+    cmap = ListedColormap(COULEURS)
+
+    dossier = Path(DOSSIER_SORTIE)
+    sortie = dossier / "cartes_couleur"
+    sortie.mkdir(exist_ok=True)
+
+    for f in sorted(dossier.glob("*_classes.tif")):
+        with rasterio.open(f) as src:
+            classes = src.read(1)
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.imshow(classes, cmap=cmap, vmin=0, vmax=5, interpolation="nearest")
+        ax.set_title(f.stem.replace("_classes", ""))
+        ax.axis("off")
+        ax.legend(handles=[Patch(color=c, label=n) for c, n in zip(COULEURS, NOMS)],
+                  loc="lower center", bbox_to_anchor=(0.5, -0.12), ncol=3, fontsize=7)
+        fig.savefig(sortie / (f.stem.replace("_classes", "") + "_carte.png"), dpi=100, bbox_inches="tight")
+        plt.close(fig)
+        print("OK", f.name)
+    print("Images dans :", sortie)
+
+    # ---- Une planche par vallée : toutes les années sur une seule image ----
+    for vallee in ["Ossau_Oloron", "Saison_Mauleon"]:
+        fichiers = sorted(dossier.glob(f"*_{vallee}_classes.tif"))
+        if not fichiers:
+            continue
+        n = len(fichiers)
+        ncol = 7
+        nlig = int(np.ceil(n / ncol))
+        fig, axes = plt.subplots(nlig, ncol, figsize=(2.2 * ncol, 2.6 * nlig))
+        axes = np.atleast_1d(axes).ravel()
+        for ax in axes:
+            ax.axis("off")
+        for ax, f in zip(axes, fichiers):
+            with rasterio.open(f) as src:
+                classes = src.read(1)
+            ax.imshow(classes, cmap=cmap, vmin=0, vmax=5, interpolation="nearest")
+            ax.set_title(f.name[:4], fontsize=9)
+        fig.legend(handles=[Patch(color=c, label=n_) for c, n_ in zip(COULEURS, NOMS)],
+                   loc="lower center", ncol=5, fontsize=10)
+        fig.suptitle(vallee.replace("_", " "), fontsize=14)
+        fig.savefig(sortie / f"planche_{vallee}.png", dpi=110, bbox_inches="tight")
+        plt.close(fig)
+        print("OK planche", vallee)
