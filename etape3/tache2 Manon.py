@@ -1,888 +1,100 @@
-# Programme 1 (Batch - 2 bassins / 2 MNT + aperçu couleur + NaN hors bassin)
-# -*- coding: utf-8 -*-
-"""
-Script Spyder : separer_zones_vallee_batch_2bassins.py
-Sous-groupe 3 (Manon, Loan) - Workflow satellite
-
-Entrées attendues :
-- Un dossier contenant plusieurs GeoTIFF de classification (.tif) pour 2 bassins
-- Deux GeoTIFF de MNT (.tif), un pour chaque bassin
-"""
-
+import re
 from pathlib import Path
-import numpy as np
-import matplotlib.pyplot as plt
-from scipy.ndimage import distance_transform_edt, binary_closing
-import rasterio
-from rasterio.warp import reproject, Resampling
 
-RGB_EAU_DEFAUT: tuple[int, int, int] = (0, 110, 255)
-# Palette si votre .tif est à 1 bande contenant des codes de classes (ex. 1, 2, 3, 4)
-PALETTE_CLASSES_1BANDE: dict[int, tuple[int, int, int]] = {
-    1: (0, 110, 255),     # Eau
-    2: (160, 160, 160),   # Roche / sol nu
-    3: (140, 210, 90),    # Végétation rase
-    4: (30, 110, 40),     # Forêt
-}
-
-
-def charger_grille_rgb(chemin_rgb: str | Path) -> tuple[np.ndarray, dict]:
-    """
-    Charge une image .tif (3 bandes RGB ou 1 bande classée) et retourne
-    (array_hwc en uint8, profil_rasterio).
-    """
-    with rasterio.open(chemin_rgb) as src:
-        profil = src.meta.copy()
-        res_x, res_y = src.res
-        if not np.isclose(abs(res_x), abs(res_y), rtol=1e-2):
-            print(f"Attention : pixels non carrés ({res_x} m x {res_y} m), moyenne utilisée.")
-        profil["resolution_m"] = float((abs(res_x) + abs(res_y)) / 2.0)
-
-        if src.count >= 3:
-            rgb = src.read([1, 2, 3]).astype(np.uint8)
-            grille_rgb = np.transpose(rgb, (1, 2, 0))
-            return grille_rgb, profil
-
-        # Cas d'un raster à 1 seule bande
-        bande1 = src.read(1)
-        h, w = bande1.shape
-        grille_rgb = np.zeros((h, w, 3), dtype=np.uint8)
-
-        # 1) Si le GeoTIFF contient une colormap intégrée (ex. QGIS / classification)
-        try:
-            cmap = src.colormap(1)
-        except ValueError:
-            cmap = None
-
-        if cmap:
-            for val, rgba in cmap.items():
-                grille_rgb[bande1 == val] = rgba[:3]
-            print("Raster 1 bande avec colormap converti en RGB.")
-            return grille_rgb, profil
-
-        # 2) Sinon, mapping par codes de classes (1, 2, 3, 4) si reconnus
-        valeurs_uniques = set(
-            np.unique(bande1[~np.isnan(bande1)])
-            if np.issubdtype(bande1.dtype, np.floating)
-            else np.unique(bande1)
-        )
-        if valeurs_uniques.issubset(set(PALETTE_CLASSES_1BANDE.keys()) | {0, 255}):
-            for code, rgb_tuple in PALETTE_CLASSES_1BANDE.items():
-                grille_rgb[bande1 == code] = rgb_tuple
-            print("Raster 1 bande (codes classes) converti en RGB via PALETTE_CLASSES_1BANDE.")
-            return grille_rgb, profil
-
-        # 3) Repli général : normalisation de la bande unique en niveaux de gris RGB
-        valide = (
-            ~np.isnan(bande1)
-            if np.issubdtype(bande1.dtype, np.floating)
-            else (
-                bande1 != src.nodata
-                if src.nodata is not None
-                else np.ones_like(bande1, dtype=bool)
-            )
-        )
-        gris = np.zeros((h, w), dtype=np.uint8)
-        if np.any(valide):
-            vmin = float(np.min(bande1[valide]))
-            vmax = float(np.max(bande1[valide]))
-            if vmax > vmin:
-                gris[valide] = np.clip(
-                    ((bande1[valide] - vmin) / (vmax - vmin)) * 255, 0, 255
-                ).astype(np.uint8)
-        grille_rgb[:, :, 0] = gris
-        grille_rgb[:, :, 1] = gris
-        grille_rgb[:, :, 2] = gris
-        print("Raster 1 bande converti en niveaux de gris RGB.")
-        return grille_rgb, profil
-
-
-def charger_mnt_aligne(chemin_mnt: str | Path, profil_ref: dict) -> np.ndarray:
-    """
-    Charge le MNT (.tif) et l'aligne sur la grille de référence (même taille,
-    résolution et projection). Les zones hors MNT / hors bassin valent np.nan.
-    """
-    h_ref, w_ref = profil_ref["height"], profil_ref["width"]
-    mnt_aligne = np.full((h_ref, w_ref), np.nan, dtype=np.float32)
-
-    with rasterio.open(chemin_mnt) as src:
-        nodata = src.nodata
-        mnt_src = src.read(1).astype(np.float32)
-        if nodata is not None:
-            if np.isnan(nodata):
-                mnt_src[~np.isfinite(mnt_src)] = np.nan
-            else:
-                mnt_src[np.isclose(mnt_src, float(nodata))] = np.nan
-
-        reproject(
-            source=mnt_src,
-            destination=mnt_aligne,
-            src_transform=src.transform,
-            src_crs=src.crs,
-            src_nodata=np.nan,
-            dst_transform=profil_ref["transform"],
-            dst_crs=profil_ref["crs"],
-            dst_nodata=np.nan,
-            resampling=Resampling.bilinear,
-        )
-
-    mnt_aligne[~np.isfinite(mnt_aligne)] = np.nan
-    return mnt_aligne
-
-
-def extraire_masque_cours_eau_depuis_rgb(
-    grille_rgb: np.ndarray,
-    mnt: np.ndarray,
-    masque_bassin: np.ndarray,
-    rgb_eau: tuple[int, int, int] = RGB_EAU_DEFAUT,
-) -> np.ndarray:
-    r, g, b = rgb_eau
-    masque_eau = (
-        masque_bassin
-        & (grille_rgb[:, :, 0] == r)
-        & (grille_rgb[:, :, 1] == g)
-        & (grille_rgb[:, :, 2] == b)
-    )
-
-    if np.sum(masque_eau) >= 2:
-        masque_eau = binary_closing(masque_eau, structure=np.ones((3, 3))) & masque_bassin
-        return masque_eau.astype(bool)
-
-    print("Aucun pixel 'Eau' trouvé avec ce code RGB dans le bassin : repli sur les points bas du MNT.")
-    mnt_valide = masque_bassin & np.isfinite(mnt)
-    if np.sum(mnt_valide) >= 2:
-        seuil_bas = np.nanpercentile(mnt[mnt_valide], 5.0)
-        return mnt_valide & (mnt <= seuil_bas)
-
-    # Secours ultime si le MNT est vide/non superposé : bande centrale verticale dans le bassin
-    print("Attention : MNT sans pixels valides superposés ; axe central utilisé par défaut.")
-    masque_secours = np.zeros(grille_rgb.shape[:2], dtype=bool)
-    milieu = grille_rgb.shape[1] // 2
-    masque_secours[:, max(0, milieu - 1) : min(grille_rgb.shape[1], milieu + 2)] = True
-    return masque_secours & masque_bassin
-
-
-def calculer_pente_reference_lit(
-    mnt: np.ndarray, masque_cours_eau: np.ndarray, resolution_m: float
-) -> float:
-    altitudes_lit = mnt[masque_cours_eau]
-    altitudes_valides = altitudes_lit[np.isfinite(altitudes_lit)]
-
-    if altitudes_valides.size >= 2:
-        denivele_total = float(np.max(altitudes_valides) - np.min(altitudes_valides))
-        nb_pixels_lit = int(np.sum(masque_cours_eau & np.isfinite(mnt)))
-        longueur_lit_m = max(nb_pixels_lit * resolution_m, resolution_m)
-        pente = denivele_total / longueur_lit_m
-        return pente if pente > 0 else 0.01
-
-    valides_global = mnt[np.isfinite(mnt)]
-    if valides_global.size >= 2:
-        denivele_global = float(np.max(valides_global) - np.min(valides_global))
-        longueur_approx = max(mnt.shape[0] * resolution_m, resolution_m)
-        pente = denivele_global / longueur_approx
-        return pente if pente > 0 else 0.01
-
-    print("Attention : aucune altitude valide dans le MNT, pente de référence fixée à 1%.")
-    return 0.01
-
-
-def separer_zones_vallee(
-    grille_rgb: np.ndarray,
-    mnt: np.ndarray,
-    masque_cours_eau: np.ndarray,
-    resolution_m: float,
-    facteur_seuil_pente: float = 5.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Sépare le fond de vallée et les versants uniquement à l'intérieur du bassin
-    (là où `mnt` est fini). Les pixels hors bassin sont exclus.
-
-    Retourne :
-    - grille_fond_vallee_rgb : array (H, W, 3) uint8
-    - grille_versant_rgb     : array (H, W, 3) uint8
-    - masque_fond_vallee     : array (H, W) bool (True = fond de vallée dans le bassin)
-    - masque_bassin          : array (H, W) bool (True = dans le bassin, False = hors bassin)
-    """
-    masque_bassin = np.isfinite(mnt)
-
-    pente_lit_ref = calculer_pente_reference_lit(mnt, masque_cours_eau, resolution_m)
-    seuil_pente = min(pente_lit_ref * facteur_seuil_pente, 0.30)  # plafonné à 30 %
-
-    print(f"Pente longitudinale du lit de référence : {pente_lit_ref * 100:.2f} %")
-    print(f"Seuil de pente transversale retenu     : {seuil_pente * 100:.2f} %")
-    print(f"Pixels dans le bassin : {int(np.sum(masque_bassin))} | hors bassin (NaN) : {int(np.sum(~masque_bassin))}")
-
-    distances_pixels, indices_plus_proche = distance_transform_edt(
-        ~masque_cours_eau, return_indices=True
-    )
-    distance_perpendiculaire_m = distances_pixels * resolution_m
-    altitude_lit_proche = mnt[indices_plus_proche[0], indices_plus_proche[1]]
-
-    denivele_transversal = np.maximum(0.0, mnt - altitude_lit_proche)
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        pente_transversale = np.where(
-            distance_perpendiculaire_m > 0,
-            denivele_transversal / distance_perpendiculaire_m,
-            0.0,
-        )
-
-    mnt_valide = masque_bassin & np.isfinite(altitude_lit_proche)
-    masque_fond_vallee = mnt_valide & (pente_transversale <= seuil_pente)
-    masque_versant = mnt_valide & (~masque_fond_vallee)
-
-    grille_fond_vallee_rgb = np.zeros_like(grille_rgb, dtype=np.uint8)
-    grille_versant_rgb = np.zeros_like(grille_rgb, dtype=np.uint8)
-
-    grille_fond_vallee_rgb[masque_fond_vallee] = grille_rgb[masque_fond_vallee]
-    grille_versant_rgb[masque_versant] = grille_rgb[masque_versant]
-
-    return grille_fond_vallee_rgb, grille_versant_rgb, masque_fond_vallee, masque_bassin
-
-
-def sauvegarder_resultats(
-    chemin_sortie_fond_rgb: str | Path,
-    chemin_sortie_versant_rgb: str | Path,
-    chemin_sortie_masque: str | Path,
-    grille_fond_vallee_rgb: np.ndarray,
-    grille_versant_rgb: np.ndarray,
-    masque_fond_vallee: np.ndarray,
-    masque_bassin: np.ndarray,
-    profil_ref: dict,
-    rgb_en_float32_nan: bool = True,
-) -> None:
-    """
-    Exporte les deux grilles RGB séparées (fond de vallée et versants) ainsi que
-    le masque binaire en GeoTIFF (.tif), avec NaN (ou nodata) hors du bassin.
-    """
-    profil_base = profil_ref.copy()
-    profil_base.pop("resolution_m", None)
-
-    if rgb_en_float32_nan:
-        profil_rgb = profil_base.copy()
-        profil_rgb.update(
-            driver="GTiff",
-            dtype=rasterio.float32,
-            count=3,
-            nodata=np.nan,
-            compress="lzw",
-        )
-        fond_out = grille_fond_vallee_rgb.astype(np.float32)
-        versant_out = grille_versant_rgb.astype(np.float32)
-        fond_out[~masque_bassin] = np.nan
-        versant_out[~masque_bassin] = np.nan
-
-        with rasterio.open(chemin_sortie_fond_rgb, "w", **profil_rgb) as dst:
-            dst.write(np.transpose(fond_out, (2, 0, 1)))
-
-        with rasterio.open(chemin_sortie_versant_rgb, "w", **profil_rgb) as dst:
-            dst.write(np.transpose(versant_out, (2, 0, 1)))
-    else:
-        profil_rgb = profil_base.copy()
-        profil_rgb.update(
-            driver="GTiff",
-            dtype=rasterio.uint8,
-            count=3,
-            compress="lzw",
-        )
-        with rasterio.open(chemin_sortie_fond_rgb, "w", **profil_rgb) as dst:
-            dst.write(np.transpose(grille_fond_vallee_rgb, (2, 0, 1)))
-
-        with rasterio.open(chemin_sortie_versant_rgb, "w", **profil_rgb) as dst:
-            dst.write(np.transpose(grille_versant_rgb, (2, 0, 1)))
-
-    # Masque : 1 = fond de vallée, 0 = versant, 255 (nodata) = hors bassin
-    masque_out = np.full(masque_fond_vallee.shape, 255, dtype=np.uint8)
-    masque_out[masque_bassin] = masque_fond_vallee[masque_bassin].astype(np.uint8)
-
-    profil_masque = profil_base.copy()
-    profil_masque.update(
-        driver="GTiff",
-        dtype=rasterio.uint8,
-        count=1,
-        nodata=255,
-        compress="lzw",
-    )
-
-    with rasterio.open(chemin_sortie_masque, "w", **profil_masque) as dst:
-        dst.write(masque_out, 1)
-
-
-def afficher_vallee(
-    grille_entree: np.ndarray,
-    mnt: np.ndarray,
-    masque_cours_eau: np.ndarray,
-    masque_fond: np.ndarray,
-    masque_bassin: np.ndarray,
-    grille_fond_vallee_rgb: np.ndarray,
-    grille_versant_rgb: np.ndarray,
-    titre_image: str = "",
-    chemin_png: Path | None = None,
-    afficher_plot: bool = True,
-) -> None:
-    """
-    Affiche en couleur la grille d'entrée, le MNT (NaN hors bassin), le masque des zones
-    et les deux grilles RGB séparées, et peut sauvegarder la figure en PNG.
-    """
-    entree_visu = grille_entree.astype(float) / 255.0
-    fond_visu = grille_fond_vallee_rgb.astype(float) / 255.0
-    versant_visu = grille_versant_rgb.astype(float) / 255.0
-
-    # Hors bassin -> gris clair neutre dans les aperçus RGB
-    hors_bassin = ~masque_bassin
-    for arr in (entree_visu, fond_visu, versant_visu):
-        arr[hors_bassin] = [0.85, 0.85, 0.85]
-
-    zones_couleur = np.full((*masque_fond.shape, 3), 0.85, dtype=float)
-    zones_couleur[masque_fond] = [230 / 255.0, 85 / 255.0, 60 / 255.0]     # Fond de vallée
-    zones_couleur[masque_bassin & (~masque_fond)] = [65 / 255.0, 125 / 255.0, 215 / 255.0]  # Versants
-
-    mnt_visu = np.ma.masked_invalid(mnt)
-
-    fig, axes = plt.subplots(1, 5, figsize=(22, 4.5))
-    if titre_image:
-        fig.suptitle(titre_image, fontsize=12)
-
-    axes[0].imshow(entree_visu)
-    axes[0].set_title("1. Grille RGB d'entrée\n(Gris = Hors bassin / NaN)")
-
-    im_mnt = axes[1].imshow(mnt_visu, cmap="terrain")
-    axes[1].set_title("2. MNT aligné\n(NaN hors bassin)")
-    plt.colorbar(im_mnt, ax=axes[1], fraction=0.046, pad=0.04)
-
-    axes[2].imshow(zones_couleur)
-    axes[2].contour(masque_cours_eau & masque_bassin, levels=[0.5], colors="cyan", linewidths=1.0)
-    axes[2].set_title("3. Zones séparées\n(Corail = Fond | Bleu = Versant)")
-
-    axes[3].imshow(fond_visu)
-    axes[3].set_title("4. Fond de vallée RGB")
-
-    axes[4].imshow(versant_visu)
-    axes[4].set_title("5. Versants RGB")
-
-    for ax in axes:
-        ax.axis("off")
-    plt.tight_layout()
-
-    if chemin_png is not None:
-        fig.savefig(chemin_png, dpi=180, bbox_inches="tight")
-
-    if afficher_plot:
-        plt.show()
-    else:
-        plt.close(fig)
-
-
-def traiter_fichier_tif(
-    chemin_classes_rgb: Path,
-    chemin_mnt: Path,
-    dossier_sortie: Path,
-    rgb_eau: tuple[int, int, int] = RGB_EAU_DEFAUT,
-    facteur_seuil_pente: float = 1.0,
-    afficher_plot: bool = True,
-    sauvegarder_png: bool = True,
-    rgb_en_float32_nan: bool = True,
-) -> None:
-    """
-    Exécute le traitement complet sur un fichier .tif de classification avec son MNT.
-    """
-    print(f"\n--- Traitement de : {chemin_classes_rgb.name} (MNT : {chemin_mnt.name}) ---")
-    grille_rgb, profil_ref = charger_grille_rgb(chemin_classes_rgb)
-    mnt = charger_mnt_aligne(chemin_mnt, profil_ref)
-    masque_bassin = np.isfinite(mnt)
-
-    masque_cours_eau = extraire_masque_cours_eau_depuis_rgb(
-        grille_rgb=grille_rgb,
-        mnt=mnt,
-        masque_bassin=masque_bassin,
-        rgb_eau=rgb_eau,
-    )
-
-    grille_fond_vallee_rgb, grille_versant_rgb, masque_fond_vallee, masque_bassin = separer_zones_vallee(
-        grille_rgb=grille_rgb,
-        mnt=mnt,
-        masque_cours_eau=masque_cours_eau,
-        resolution_m=profil_ref["resolution_m"],
-        facteur_seuil_pente=facteur_seuil_pente,
-    )
-
-    stem = chemin_classes_rgb.stem
-    chemin_sortie_fond = dossier_sortie / f"{stem}_fond_vallee_rgb.tif"
-    chemin_sortie_versant = dossier_sortie / f"{stem}_versants_rgb.tif"
-    chemin_sortie_masque = dossier_sortie / f"{stem}_masque_fond_vallee.tif"
-    chemin_sortie_png = dossier_sortie / f"{stem}_apercu_couleur.png" if sauvegarder_png else None
-
-    sauvegarder_resultats(
-        chemin_sortie_fond_rgb=chemin_sortie_fond,
-        chemin_sortie_versant_rgb=chemin_sortie_versant,
-        chemin_sortie_masque=chemin_sortie_masque,
-        grille_fond_vallee_rgb=grille_fond_vallee_rgb,
-        grille_versant_rgb=grille_versant_rgb,
-        masque_fond_vallee=masque_fond_vallee,
-        masque_bassin=masque_bassin,
-        profil_ref=profil_ref,
-        rgb_en_float32_nan=rgb_en_float32_nan,
-    )
-    print(
-        f"Sauvegardé : {chemin_sortie_fond.name}, "
-        f"{chemin_sortie_versant.name}, {chemin_sortie_masque.name}"
-    )
-
-    if afficher_plot or sauvegarder_png:
-        afficher_vallee(
-            grille_entree=grille_rgb,
-            mnt=mnt,
-            masque_cours_eau=masque_cours_eau,
-            masque_fond=masque_fond_vallee,
-            masque_bassin=masque_bassin,
-            grille_fond_vallee_rgb=grille_fond_vallee_rgb,
-            grille_versant_rgb=grille_versant_rgb,
-            titre_image=chemin_classes_rgb.name,
-            chemin_png=chemin_sortie_png,
-            afficher_plot=afficher_plot,
-        )
-        if sauvegarder_png and chemin_sortie_png is not None:
-            print(f"Aperçu PNG sauvegardé : {chemin_sortie_png.name}")
-
-
-# ==============================================================================
-# EXECUTION DANS SPYDER : TOUS LES FICHIERS .TIF DU DOSSIER (2 BASSINS / 2 MNT)
-# ==============================================================================
-if __name__ == "__main__":
-    DOSSIER_ENTREE = Path(
-        r"H:\TD_info\donnees\donnees_calculees\sorties_SG2\cartes des classes\TIF"
-    )
-    DOSSIER_SORTIE = DOSSIER_ENTREE / "resultats_zones"
-    DOSSIER_MNT = Path(r"H:\TD_info\donnees\altitudes_bassins_L93\MNT valeurs")
-
-    # 1) Renseigner ici les vrais noms de vos 2 fichiers MNT (.tif)
-    CHEMIN_MNT_BASSIN_1 = DOSSIER_MNT / "DEM_Ossau_Oloron_L93.tif"
-    CHEMIN_MNT_BASSIN_2 = DOSSIER_MNT / "DEM_Saison_Mauleon_L93.tif"
-
-    # 2) Mots-clés (en minuscules) présents dans les noms de fichiers de chaque bassin
-    MOT_CLE_BASSIN_1 = "ossau"
-    MOT_CLE_BASSIN_2 = "saison"
-
-    # Adapter ce tuple (R, G, B) au bleu de l'eau dans vos .tif
-    RGB_EAU = (0, 110, 255)
-    FACTEUR_SEUIL_PENTE = 1.0  # ou 0.5 / 1.5 selon le rendu souhaité
-    AFFICHER_PLOT = True        # True = affiche dans l'onglet Graphiques de Spyder
-    SAUVEGARDER_PNG = True      # True = enregistre un *_apercu_couleur.png par carte
-    RGB_EN_FLOAT32_NAN = True   # True = NaN hors bassin dans les .tif RGB (float32), False = uint8 (0)
-
-    DOSSIER_SORTIE.mkdir(parents=True, exist_ok=True)
-
-    mnt_par_mot_cle = {
-        MOT_CLE_BASSIN_1.lower(): CHEMIN_MNT_BASSIN_1,
-        MOT_CLE_BASSIN_2.lower(): CHEMIN_MNT_BASSIN_2,
-    }
-
-    suffixes_exclus = (
-        "_fond_vallee_rgb",
-        "_versants_rgb",
-        "_masque_fond_vallee",
-        "vallee_versants_rgb",
-        "masque_fond_vallee",
-        "fond_vallee_rgb",
-        "versants_rgb",
-    )
-
-    fichiers_tif = [
-        f
-        for f in sorted(DOSSIER_ENTREE.glob("*.tif"))
-        if f.resolve() not in {CHEMIN_MNT_BASSIN_1.resolve(), CHEMIN_MNT_BASSIN_2.resolve()}
-        and not any(f.stem.endswith(suf) or f.stem == suf for suf in suffixes_exclus)
-    ]
-
-    if not fichiers_tif:
-        print(f"Aucun fichier .tif à traiter trouvé dans : {DOSSIER_ENTREE}")
-    else:
-        print(f"{len(fichiers_tif)} fichier(s) .tif détecté(s) à traiter.")
-        for fichier_tif in fichiers_tif:
-            nom_minuscule = fichier_tif.stem.lower()
-            mnt_choisi = None
-
-            for mot_cle, chemin_mnt in mnt_par_mot_cle.items():
-                if mot_cle and mot_cle in nom_minuscule:
-                    mnt_choisi = chemin_mnt
-                    break
-
-            if mnt_choisi is None:
-                print(
-                    f"Ignoré ({fichier_tif.name}) : aucun mot-clé de bassin "
-                    f"({MOT_CLE_BASSIN_1!r}, {MOT_CLE_BASSIN_2!r}) trouvé dans le nom."
-                )
-                continue
-
-            traiter_fichier_tif(
-                chemin_classes_rgb=fichier_tif,
-                chemin_mnt=mnt_choisi,
-                dossier_sortie=DOSSIER_SORTIE,
-                rgb_eau=RGB_EAU,
-                facteur_seuil_pente=FACTEUR_SEUIL_PENTE,
-                afficher_plot=AFFICHER_PLOT,
-                sauvegarder_png=SAUVEGARDER_PNG,
-                rgb_en_float32_nan=RGB_EN_FLOAT32_NAN,
-            )
-        print("\nTraitement par lot terminé.")
-#programme 2
-# -*- coding: utf-8 -*-
-"""
-Script Spyder : calculer_statistiques_multigrid.py
-Sous-groupe 3 (Manon, Loan) - Workflow satellite (Étape 12)
-
-Produit exactement 4 graphiques séparés :
-1. Bassin 1 (Ossau) : comparaison 1984 vs 2024
-2. Bassin 2 (Haute-Soule) : comparaison 1984 vs 2024
-3. Bassin 1 (Ossau) : comparaison Fond de vallée vs Versant à chaque date (1984 et 2024)
-4. Bassin 2 (Haute-Soule) : comparaison Fond de vallée vs Versant à chaque date (1984 et 2024)
-"""
-
-from pathlib import Path
-import numpy as np
-import pandas as pd
-
-
-
-CLASSES_RGB_DEFAUT: dict[str, tuple[int, int, int]] = {
-    "Eau": (0, 110, 255),
-    "Roche / sol nu": (160, 160, 160),
-    "Végétation rase": (140, 210, 90),
-    "Forêt": (30, 110, 40),
-}
-
-COULEURS_GRAPHIQUE_DEFAUT: dict[str, str] = {
-    "Eau": "#006EFF",
-    "Roche / sol nu": "#A0A0A0",
-    "Végétation rase": "#8CD25A",
-    "Forêt": "#1E6E28",
-}
-
-BASSIN_1 = "Ossau"
-BASSIN_2 = "Haute-Soule"
-BASSINS = [BASSIN_1, BASSIN_2]
-DATES = ["1984", "2024"]
-
-
-def charger_grille_rgb_depuis_tif(chemin_tif: str | Path) -> np.ndarray:
-    """
-    Charge un GeoTIFF (3 bandes RGB ou 1 bande) en tableau (H, W, 3) uint8.
-    """
-    with rasterio.open(chemin_tif) as src:
-        if src.count >= 3:
-            rgb = src.read([1, 2, 3]).astype(np.uint8)
-            return np.transpose(rgb, (1, 2, 0))
-
-        bande1 = src.read(1)
-        h, w = bande1.shape
-        out = np.zeros((h, w, 3), dtype=np.uint8)
-        try:
-            cmap = src.colormap(1)
-        except ValueError:
-            cmap = None
-        if cmap:
-            for val, rgba in cmap.items():
-                out[bande1 == val] = rgba[:3]
-            return out
-
-        palette_vals = list(CLASSES_RGB_DEFAUT.values())
-        for idx, rgb_tuple in enumerate(palette_vals, start=1):
-            out[bande1 == idx] = rgb_tuple
-        return out
-
-
-def calculer_statistiques_multigrid(
-    grilles_rgb: dict[str, np.ndarray],
-    palette_rgb: dict[str, tuple[int, int, int]] = CLASSES_RGB_DEFAUT,
-    masques_valides: dict[str, np.ndarray] | None = None,
-    couleurs_classes: dict[str, str] = COULEURS_GRAPHIQUE_DEFAUT,
-    titre_graphique: str = "Répartition des classes d'occupation du sol (%)",
-    chemin_sauvegarde_fig: str | Path | None = None,
-    afficher: bool = True,
-) -> tuple[pd.DataFrame, plt.Figure]:
-    """
-    Calcule les pourcentages de chaque classe RGB sur un dictionnaire de grilles
-    (en excluant les pixels sans données) et renvoie (df_pourcentages, fig).
-    """
-    if not grilles_rgb:
-        raise ValueError("Le dictionnaire 'grilles_rgb' est vide.")
-
-    noms_classes = list(palette_rgb.keys())
-    lignes_stats: list[dict[str, float]] = []
-
-    for nom_grille, grille in grilles_rgb.items():
-        if grille.ndim != 3 or grille.shape[2] != 3:
-            raise ValueError(
-                f"La grille '{nom_grille}' doit avoir la forme (H, W, 3), reçu {grille.shape}."
-            )
-
-        if masques_valides is not None and nom_grille in masques_valides:
-            valide = masques_valides[nom_grille].astype(bool)
-        else:
-            noir_est_classe = (0, 0, 0) in palette_rgb.values()
-            valide = (
-                np.ones(grille.shape[:2], dtype=bool)
-                if noir_est_classe
-                else np.any(grille != 0, axis=2)
-            )
-
-        nb_pixels_valides = int(np.sum(valide))
-        if nb_pixels_valides == 0:
-            raise ValueError(f"Aucun pixel valide trouvé dans la grille '{nom_grille}'.")
-
-        ligne: dict[str, float] = {}
-        for nom_classe in noms_classes:
-            r, g, b = palette_rgb[nom_classe]
-            correspondance = (
-                (grille[:, :, 0] == r)
-                & (grille[:, :, 1] == g)
-                & (grille[:, :, 2] == b)
-                & valide
-            )
-            ligne[nom_classe] = (int(np.sum(correspondance)) / nb_pixels_valides) * 100.0
-
-        lignes_stats.append(ligne)
-
-    df_pourcentages = pd.DataFrame(lignes_stats, index=list(grilles_rgb.keys()))
-
-    fig, ax = plt.subplots(figsize=(max(7.5, 1.5 * len(df_pourcentages)), 5.2))
-    x_positions = np.arange(len(df_pourcentages.index))
-    bas_cumul = np.zeros(len(df_pourcentages.index), dtype=float)
-
-    for nom_classe in noms_classes:
-        valeurs = df_pourcentages[nom_classe].to_numpy(dtype=float)
-        couleur = couleurs_classes.get(nom_classe, None)
-        barres = ax.bar(
-            x_positions,
-            valeurs,
-            bottom=bas_cumul,
-            width=0.52,
-            label=nom_classe,
-            color=couleur,
-            edgecolor="white",
-            linewidth=0.7,
-        )
-
-        for idx, (rect, val) in enumerate(zip(barres, valeurs)):
-            if val >= 5.0:
-                ax.text(
-                    rect.get_x() + rect.get_width() / 2.0,
-                    bas_cumul[idx] + val / 2.0,
-                    f"{val:.1f}%",
-                    ha="center",
-                    va="center",
-                    color="white" if nom_classe in ("Eau", "Forêt") else "#1A1A1A",
-                    fontsize=8.5,
-                    fontweight="bold",
-                )
-
-        bas_cumul += valeurs
-
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels(df_pourcentages.index, rotation=15, ha="right", fontsize=9.5)
-    ax.set_ylabel("Part des pixels valides (%)", fontsize=10.5)
-    ax.set_ylim(0, max(100.0, float(np.max(bas_cumul)) * 1.03))
-    ax.set_title(titre_graphique, fontsize=11.5, fontweight="bold", pad=12)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(
-        title="Classes RGB",
-        bbox_to_anchor=(1.02, 1),
-        loc="upper left",
-        frameon=False,
-    )
-
-    plt.tight_layout()
-
-    if chemin_sauvegarde_fig is not None:
-        fig.savefig(chemin_sauvegarde_fig, dpi=300, bbox_inches="tight")
-
-    if afficher:
-        plt.show()
-
-    return df_pourcentages, fig
-
-
-def generer_les_4_graphiques(
-    grilles_globales: dict[tuple[str, str], np.ndarray],
-    grilles_fond_vallee: dict[tuple[str, str], np.ndarray],
-    grilles_versants: dict[tuple[str, str], np.ndarray],
-    palette_rgb: dict[str, tuple[int, int, int]] = CLASSES_RGB_DEFAUT,
-    dossier_sortie: str | Path | None = None,
-    afficher: bool = True,
-) -> tuple[dict[str, pd.DataFrame], dict[str, plt.Figure]]:
-    """
-    Génère exactement les 4 graphiques demandés :
-    1) 'bassin1_1984_2024'          : Ossau 1984 vs 2024
-    2) 'bassin2_1984_2024'          : Haute-Soule 1984 vs 2024
-    3) 'bassin1_fond_versant_dates' : Ossau Fond vs Versant (1984 et 2024)
-    4) 'bassin2_fond_versant_dates' : Haute-Soule Fond vs Versant (1984 et 2024)
-    """
-    out_dir = Path(dossier_sortie) if dossier_sortie is not None else None
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-    tableaux: dict[str, pd.DataFrame] = {}
-    figures: dict[str, plt.Figure] = {}
-
-    # --- Graphe 1 : Bassin 1 (Ossau) comparant 1984 et 2024 ---
-    df_1, fig_1 = calculer_statistiques_multigrid(
-        grilles_rgb={
-            f"{BASSIN_1} 1984": grilles_globales[(BASSIN_1, "1984")],
-            f"{BASSIN_1} 2024": grilles_globales[(BASSIN_1, "2024")],
-        },
-        palette_rgb=palette_rgb,
-        titre_graphique=f"{BASSIN_1} — Comparaison 1984 vs 2024 (%)",
-        chemin_sauvegarde_fig=(out_dir / "1_ossau_1984_vs_2024.png") if out_dir else None,
-        afficher=afficher,
-    )
-    tableaux["bassin1_1984_2024"] = df_1
-    figures["bassin1_1984_2024"] = fig_1
-
-    # --- Graphe 2 : Bassin 2 (Haute-Soule) comparant 1984 et 2024 ---
-    df_2, fig_2 = calculer_statistiques_multigrid(
-        grilles_rgb={
-            f"{BASSIN_2} 1984": grilles_globales[(BASSIN_2, "1984")],
-            f"{BASSIN_2} 2024": grilles_globales[(BASSIN_2, "2024")],
-        },
-        palette_rgb=palette_rgb,
-        titre_graphique=f"{BASSIN_2} — Comparaison 1984 vs 2024 (%)",
-        chemin_sauvegarde_fig=(out_dir / "2_haute_soule_1984_vs_2024.png") if out_dir else None,
-        afficher=afficher,
-    )
-    tableaux["bassin2_1984_2024"] = df_2
-    figures["bassin2_1984_2024"] = fig_2
-
-    # --- Graphes 3 & 4 : Fond de vallée vs Versant à chaque date pour chaque bassin ---
-    configs_zones = [
-        (
-            BASSIN_1,
-            "bassin1_fond_versant_dates",
-            "3_ossau_fond_vs_versant_1984_2024.png",
-        ),
-        (
-            BASSIN_2,
-            "bassin2_fond_versant_dates",
-            "4_haute_soule_fond_vs_versant_1984_2024.png",
-        ),
-    ]
-
-    for bassin, cle_dict, nom_png in configs_zones:
-        sous_grilles_zones: dict[str, np.ndarray] = {}
-        for d in DATES:
-            sous_grilles_zones[f"{d} - Fond de vallée"] = grilles_fond_vallee[(bassin, d)]
-            sous_grilles_zones[f"{d} - Versant"] = grilles_versants[(bassin, d)]
-
-        df_z, fig_z = calculer_statistiques_multigrid(
-            grilles_rgb=sous_grilles_zones,
-            palette_rgb=palette_rgb,
-            titre_graphique=f"{bassin} — Fond de vallée vs Versant (1984 et 2024) (%)",
-            chemin_sauvegarde_fig=(out_dir / nom_png) if out_dir else None,
-            afficher=afficher,
-        )
-        tableaux[cle_dict] = df_z
-        figures[cle_dict] = fig_z
-
-    if out_dir is not None:
-        for cle, df_c in tableaux.items():
-            df_c.to_csv(out_dir / f"{cle}.csv", sep=";", decimal=",")
-
-    return tableaux, figures
-
-
-# ==============================================================================
-# EXECUTION DANS SPYDER
-# ==============================================================================
-if __name__ == "__main__":
-    UTILISER_DONNEES_TEST = True
-    DOSSIER_DATA = Path(r"chemin/vers/vos/donnees")
-
-    if not UTILISER_DONNEES_TEST:
-        globales = {
-            (b, d): charger_grille_rgb_depuis_tif(
-                DOSSIER_DATA / f"classes_{b.lower().replace('-', '_')}_{d}.tif"
-            )
-            for b in BASSINS
-            for d in DATES
-        }
-        fonds = {
-            (b, d): charger_grille_rgb_depuis_tif(
-                DOSSIER_DATA / f"fond_vallee_{b.lower().replace('-', '_')}_{d}.tif"
-            )
-            for b in BASSINS
-            for d in DATES
-        }
-        versants = {
-            (b, d): charger_grille_rgb_depuis_tif(
-                DOSSIER_DATA / f"versants_{b.lower().replace('-', '_')}_{d}.tif"
-            )
-            for b in BASSINS
-            for d in DATES
-        }
-        dossier_export = DOSSIER_DATA / "graphiques_4"
-    else:
-        rng = np.random.default_rng(123)
-        H, W = 100, 100
-        palette_liste = list(CLASSES_RGB_DEFAUT.values())
-
-        def generer_grille(probas: list[float]) -> np.ndarray:
-            idx = rng.choice(len(palette_liste), size=(H, W), p=probas)
-            arr = np.zeros((H, W, 3), dtype=np.uint8)
-            for k, rgb in enumerate(palette_liste):
-                arr[idx == k] = rgb
-            return arr
-
-        masque_fond_sim = np.zeros((H, W), dtype=bool)
-        masque_fond_sim[:, 35:65] = True
-
-        globales, fonds, versants = {}, {}, {}
-        for b in BASSINS:
-            for d in DATES:
-                p_global = [0.10, 0.25, 0.30, 0.35] if d == "1984" else [0.08, 0.18, 0.34, 0.40]
-                g_glob = generer_grille(p_global)
-                g_fond = g_glob.copy()
-                g_fond[~masque_fond_sim] = [0, 0, 0]
-                g_vers = g_glob.copy()
-                g_vers[masque_fond_sim] = [0, 0, 0]
-
-                globales[(b, d)] = g_glob
-                fonds[(b, d)] = g_fond
-                versants[(b, d)] = g_vers
-
-        dossier_export = None
-
-    dfs_4, figs_4 = generer_les_4_graphiques(
-        grilles_globales=globales,
-        grilles_fond_vallee=fonds,
-        grilles_versants=versants,
-        palette_rgb=CLASSES_RGB_DEFAUT,
-        dossier_sortie=dossier_export,
-        afficher=True,
-    )
-
-    for nom, df_res in dfs_4.items():
-        print(f"\n--- {nom} ---")
-        print(df_res.round(2))
-
-
-# programme 3 de cartes de changement 
 import geopandas as gpd
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
-from rasterio.features import geometry_mask
+import pandas as pd
+import rasterio
+from rasterio.crs import CRS
+from rasterio.features import geometry_mask, rasterize
+from rasterio.transform import array_bounds
+from rasterio.warp import Resampling, reproject, transform as warp_transform
+from scipy.ndimage import binary_closing, distance_transform_edt
 
-# =====================================================================
-# 1. CHEMINS DES FICHIERS D'ENTRÉE (À MODIFIER SELON VOTRE DOSSIER)
-# =====================================================================
-shp_path = r"H:\TD_info\donnees\bassin_versant\bassins_versants.shp"
-tif_ancien_path = r"H:\TD_info\donnees\donnees_fausses\sorties_SG2\1985_haute_soule_classes.tif"
-tif_nouveau_path = r"H:\TD_info\donnees\donnees_fausses\sorties_SG2\2023_haute_soule_classes.tif"
 
-# =====================================================================
-# 2. CORRESPONDANCE DES CLASSES EN ENTRÉE (DONNÉES 1 BANDE / 1D PAR PIXEL)
-# Remplacez les valeurs ci-dessous par les codes présents dans vos .tif
-# =====================================================================
+def _reparer_affine():
+    """Contournement du bug de propriété mise en cache sur Affine dans certaines versions."""
+    try:
+        from affine import Affine
+    except ImportError:
+        return
+    try:
+        tuple(Affine.identity())
+    except TypeError:
+        attribut = Affine.__dict__.get("_astuple")
+        fonction = getattr(attribut, "func", None)
+        if fonction is not None:
+            Affine._astuple = property(fonction)
+
+
+_reparer_affine()
+
+
+# 1. PARAMÈTRES
+
+EXECUTER = {1: False, 2: True, 3: True, 4: True, 5: True}
+EPSG_DEFAUT_L93 = 2154
+
+# ---------- Programme 1 : fond de vallée / versants ----------
+P1_DOSSIER_ENTREE = Path(r"D:\sorties_SG2\cartes des classes\TIF")
+P1_DOSSIER_SORTIE = P1_DOSSIER_ENTREE / "resultats_zones"
+P1_DOSSIER_MNT = Path(r"D:\altitudes")
+P1_MNT_PAR_MOT_CLE = {
+    "ossau": P1_DOSSIER_MNT / "DEM_Ossau_Oloron_L93.tif",
+    "saison": P1_DOSSIER_MNT / "DEM_Saison_Mauleon_L93.tif",
+}
+P1_RGB_EAU = (0, 110, 255)
+P1_FACTEUR_SEUIL_PENTE = 1.0
+P1_RGB_EN_FLOAT32_NAN = True
+P1_SAUVEGARDER_PNG = True
+P1_SAUVEGARDER_PNG_DANS_DOSSIER_ENTREE = True
+P1_AFFICHER_PNG = False
+
+PALETTE_CLASSES_1BANDE = {
+    1: (0, 110, 255),    # Eau
+    2: (160, 160, 160),  # Roche / sol nu
+    3: (140, 210, 90),   # Végétation rase
+    4: (30, 110, 40),    # Forêt
+    5: (255, 0, 0),      # Autres
+}
+
+# ---------- Programme 2 : statistiques et graphiques ----------
+P2_DOSSIER_ZONES = P1_DOSSIER_SORTIE
+P2_DOSSIER_EXPORT = P2_DOSSIER_ZONES / "graphiques_4"
+P2_AFFICHER = True
+P2_BASSINS = {"Ossau": "ossau", "Mauleon": "saison"}
+P2_DATES = ("1984", "2024")
+CLASSES_RGB = {
+    "Eau": (0, 110, 255),
+    "Roche / sol nu": (160, 160, 160),
+    "Végétation rase": (140, 210, 90),
+    "Forêt": (30, 110, 40),
+    "Autres": (255, 0, 0),
+}
+COULEURS_GRAPHIQUE = {
+    "Eau": "#006EFF",
+    "Roche / sol nu": "#A0A0A0",
+    "Végétation rase": "#8CD25A",
+    "Forêt": "#1E6E28",
+    "Autres": "#FF0000",
+}
+
+# ---------- Programme 3 : cartes de changement (Ossau et Mauleon) ----------
+P3_SHP_PATH = r"D:\bassin_versant\bassins_versants.shp"
+P3_BASSINS_CHANGEMENT = {
+    "Ossau": {
+        "ancien": r"D:\sorties_SG2\cartes des classes\TIF\1984_Ossau_Oloron_classes.tif",
+        "nouveau": r"D:\sorties_SG2\cartes des classes\TIF\2024_Ossau_Oloron_classes.tif",
+        "mot_cle_shp": "ossau",
+    },
+    "Mauleon": {
+        "ancien": r"D:\sorties_SG2\cartes des classes\TIF\1984_Saison_Mauleon_classes.tif",
+        "nouveau": r"D:\sorties_SG2\cartes des classes\TIF\2024_Saison_Mauleon_classes.tif",
+        "mot_cle_shp": "saison",
+    },
+}
 CODES_CLASSES = {
     "eau": 1,
     "roche_sol_nu": 2,
@@ -890,514 +102,1076 @@ CODES_CLASSES = {
     "foret": 4,
     "autres": 5,
 }
-
 CLASSES_CHANGEMENT = ["foret", "vegetation_rase", "roche_sol_nu"]
+COULEUR_STABLE = np.array([0, 0, 255], dtype=np.uint8)
+COULEUR_PERTE = np.array([255, 0, 0], dtype=np.uint8)
+COULEUR_GAIN = np.array([0, 255, 0], dtype=np.uint8)
+COULEUR_BLANC = np.array([255, 255, 255], dtype=np.uint8)
+COULEUR_HORS_BV = np.array([128, 128, 128], dtype=np.uint8)
 
-# =====================================================================
-# 3. COULEURS RGB DE LA CARTE DE CHANGEMENT GÉNÉRÉE
-# =====================================================================
-COULEUR_STABLE = np.array([0, 0, 255], dtype=np.uint8)      # Bleu
-COULEUR_PERTE = np.array([255, 0, 0], dtype=np.uint8)       # Rouge
-COULEUR_GAIN = np.array([0, 255, 0], dtype=np.uint8)        # Vert
-COULEUR_BLANC = np.array([255, 255, 255], dtype=np.uint8)  # Blanc (NaN dans BV et autres pixels valides)
-COULEUR_HORS_BV = np.array([128, 128, 128], dtype=np.uint8) # Gris (hors BV)
+# ---------- Programme 4 : matrices de confusion (1990, 2000, 2006, 2012, 2018) ----------
+P4_ANNEES = (1990, 2000, 2006, 2012, 2018)
+P4_DOSSIER_TIF = Path(r"D:\sorties_SG2\cartes des classes\TIF")
+P4_DOSSIER_CLC = Path(r"D:\CLC_L93_triés")
+P4_DOSSIER_SORTIE = P4_DOSSIER_TIF / "matrices_confusion_clc"
+P4_BASSIN_MOT_CLE = "ossau"
+P4_CLC_CODE_FIELD = None
+P4_AFFICHER_FIGURES = True
+P4_SAUVEGARDER_FIGURES = True
+P4_CLASSES = ["Eau", "Roche / sol nu", "Végétation rase", "Forêt", "Autres"]
+P4_RGB_TO_CLASS = {
+    (0, 110, 255): 0,
+    (0, 0, 255): 0,
+    (160, 160, 160): 1,
+    (255, 255, 0): 1,
+    (140, 210, 90): 2,
+    (144, 238, 144): 2,
+    (30, 110, 40): 3,
+    (0, 100, 0): 3,
+    (255, 0, 0): 4,
+}
+P4_CODE_TO_CLASS = {
+    CODES_CLASSES["eau"]: 0,
+    CODES_CLASSES["roche_sol_nu"]: 1,
+    CODES_CLASSES["vegetation_rase"]: 2,
+    CODES_CLASSES["foret"]: 3,
+    CODES_CLASSES["autres"]: 4,
+}
+P4_CLC_PAR_CLASSE = {
+    0: [511, 5111, 5112, 512, 521, 522, 523],
+    1: [331, 332, 335],
+    2: [141, 142, 211, 2111, 2112, 212, 213, 221, 222, 2221, 2222, 2223, 2224, 223,
+        231, 241, 242, 243, 244, 321, 322, 323, 324, 333, 411, 412, 421, 422, 423],
+    3: [311, 3111, 3112, 312, 313],
+    4: [111, 112, 121, 122, 123, 124, 131, 132, 133, 334],
+}
+P4_CLC_TO_CLASS = {code: cid for cid, codes in P4_CLC_PAR_CLASSE.items() for code in codes}
+
+# ---------- Programme 5 : NDVI et événements (fichiers .csv des dossiers 64 et ONF) ----------
+P5_DOSSIER_TIF = Path(r"D:\sorties_SG2\NDVI")
+P5_DOSSIER_SORTIE = P5_DOSSIER_TIF / "resultats_evenements"
+# Dossiers (ou fichiers .csv) contenant les CSV de mouvements
+P5_DOSSIERS_CSV = [
+    Path(r"D:\64"),
+    Path(r"D:\ONF"),
+]
+# Séparateur détecté automatiquement dans l'en-tête ; P5_SEPARATEUR_CSV sert de repli
+P5_SEPARATEUR_CSV = ";"
+P5_SEPARATEURS_POSSIBLES = (";", ",", "\t", "|")
+P5_EPSG_DEFAUT_NDVI = 2154
+ANNEE_DEBUT = 1984
+ANNEE_FIN = 2024
+P5_TAILLE_FENETRE = 5
+# Mot-clé (minuscules) dans nom_shp / nom du fichier -> nom du bassin affiché sur les graphiques
+# Événements ignorés (et jamais traités) si 'nom_left', 'nom_shp' ou 'vallee' contient un de ces mots-clés (minuscules)
+P5_BASSINS_EXCLUS = ["steengrace", "sainteengrace"]
+P5_NOMS_BASSINS = {
+    "ossau": "Ossau (Oloron)",
+    "saison": "Saison (Mauléon)",
+}
+P5_AFFICHER_FIGURES = True
 
 
-def lire_bande_et_masque_nan(path_tif):
-    """Lit un raster TIF à 1 bande (2D spatial) et détecte les pixels NaN / NoData."""
-    with rasterio.open(path_tif) as src:
-        if src.count != 1:
-            raise ValueError(
-                f"Le fichier {path_tif} contient {src.count} bandes (1 bande attendue)."
-            )
-        # Lecture de la première bande -> tableau 2D (hauteur, largeur)
-        data = src.read(1)
-        nodata = src.nodata
-        transform = src.transform
-        crs = src.crs
-        height, width = src.height, src.width
 
-        if np.issubdtype(data.dtype, np.floating):
-            nan_mask = np.isnan(data)
+
+# 2. PROGRAMME 1 : FOND DE VALLÉE / VERSANTS (2 GRILLES RGB + PNG)
+
+def charger_grille_rgb(chemin):
+    """Charge un .tif (3 bandes RGB ou 1 bande classée) -> (grille (H, W, 3) uint8, profil, résolution en m)."""
+    with rasterio.open(chemin) as src:
+        profil = src.meta.copy()
+        res_x, res_y = (abs(r) for r in src.res)
+        resolution_m = float((res_x + res_y) / 2.0)
+
+        if src.count >= 3:
+            rgb = src.read([1, 2, 3])
+            if np.issubdtype(rgb.dtype, np.floating):
+                rgb = np.nan_to_num(rgb)
+            return np.ascontiguousarray(np.moveaxis(rgb, 0, -1)).astype(np.uint8), profil, resolution_m
+
+        bande = src.read(1)
+        grille = np.zeros((*bande.shape, 3), dtype=np.uint8)
+
+        try:
+            cmap = src.colormap(1)
+        except ValueError:
+            cmap = None
+        if cmap:
+            for val, rgba in cmap.items():
+                grille[bande == val] = rgba[:3]
+            return grille, profil, resolution_m
+
+        if np.issubdtype(bande.dtype, np.floating):
+            codes = np.unique(bande[~np.isnan(bande)])
         else:
-            nan_mask = np.zeros((height, width), dtype=bool)
+            codes = np.unique(bande)
+        if set(codes.tolist()) <= set(PALETTE_CLASSES_1BANDE) | {0, 255}:
+            for code, rgb_tuple in PALETTE_CLASSES_1BANDE.items():
+                grille[bande == code] = rgb_tuple
+            return grille, profil, resolution_m
 
-        if nodata is not None:
-            if isinstance(nodata, float) and np.isnan(nodata):
-                nan_mask |= np.isnan(data)
+        valide = np.isfinite(bande)
+        if src.nodata is not None:
+            valide &= bande != src.nodata
+        if valide.any():
+            vmin, vmax = float(bande[valide].min()), float(bande[valide].max())
+            if vmax > vmin:
+                gris = np.zeros(bande.shape, dtype=np.uint8)
+                gris[valide] = ((bande[valide] - vmin) / (vmax - vmin) * 255).astype(np.uint8)
+                grille[:] = gris[..., None]
+        return grille, profil, resolution_m
+
+
+def charger_mnt_aligne(chemin_mnt, profil_ref, cache_mnt=None):
+    """Charge le MNT (avec cache optionnel par chemin) et le reprojette sur la grille de référence."""
+    mnt = np.full((profil_ref["height"], profil_ref["width"]), np.nan, dtype=np.float32)
+    crs_dst = profil_ref.get("crs") or CRS.from_epsg(EPSG_DEFAUT_L93)
+    cle = str(Path(chemin_mnt).resolve())
+
+    if cache_mnt is not None and cle in cache_mnt:
+        src_arr, src_transform, src_crs, src_nodata = cache_mnt[cle]
+        reproject(
+            source=src_arr,
+            destination=mnt,
+            src_transform=src_transform,
+            src_crs=src_crs,
+            src_nodata=src_nodata,
+            dst_transform=profil_ref["transform"],
+            dst_crs=crs_dst,
+            dst_nodata=np.nan,
+            resampling=Resampling.bilinear,
+        )
+    else:
+        with rasterio.open(chemin_mnt) as src:
+            src_transform = src.transform
+            src_crs = src.crs or CRS.from_epsg(EPSG_DEFAUT_L93)
+            src_nodata = src.nodata
+            if cache_mnt is not None:
+                src_arr = src.read(1)
+                cache_mnt[cle] = (src_arr, src_transform, src_crs, src_nodata)
+                source = src_arr
             else:
-                nan_mask |= (data == nodata)
+                source = rasterio.band(src, 1)
+            reproject(
+                source=source,
+                destination=mnt,
+                src_transform=src_transform,
+                src_crs=src_crs,
+                src_nodata=src_nodata,
+                dst_transform=profil_ref["transform"],
+                dst_crs=crs_dst,
+                dst_nodata=np.nan,
+                resampling=Resampling.bilinear,
+            )
+    mnt[~np.isfinite(mnt)] = np.nan
+    return mnt
 
-    return data, nan_mask, transform, crs, (height, width)
+
+def extraire_masque_cours_eau(grille_rgb, mnt, masque_bassin, rgb_eau):
+    """Pixels « Eau » du bassin, sinon 5 % des points les plus bas du MNT."""
+    masque_eau = masque_bassin & np.all(grille_rgb == np.array(rgb_eau, dtype=np.uint8), axis=2)
+    if np.count_nonzero(masque_eau) >= 2:
+        return binary_closing(masque_eau, structure=np.ones((3, 3), dtype=bool)) & masque_bassin
+
+    seuil_bas = np.nanpercentile(mnt[masque_bassin], 5.0)
+    return masque_bassin & (mnt <= seuil_bas)
 
 
-def identifier_classe_grille_1d(data_2d, nan_mask, codes_dict):
-    """Associe chaque pixel (i, j) d'une grille 1-bande à son nom de classe ou 'nan'/'inconnu'."""
-    labels = np.full(data_2d.shape, "inconnu", dtype=object)
-    for nom_classe, code_val in codes_dict.items():
-        match = (~nan_mask) & (data_2d == code_val)
-        labels[match] = nom_classe
-    labels[nan_mask] = "nan"
-    return labels
+def calculer_pente_reference_lit(mnt, masque_cours_eau, resolution_m):
+    """Pente longitudinale moyenne du lit (dénivelé / longueur estimée), 1 % par défaut."""
+    altitudes = mnt[masque_cours_eau]
+    altitudes = altitudes[np.isfinite(altitudes)]
+    if altitudes.size >= 2:
+        longueur_m = max(altitudes.size * resolution_m, resolution_m)
+        pente = float(altitudes.max() - altitudes.min()) / longueur_m
+        return pente if pente > 0 else 0.01
+    return 0.01
 
 
-# =====================================================================
-# 4. CHARGEMENT DES DONNÉES ET IDENTIFICATION DES CLASSES
-# =====================================================================
-data_ancien, nan_ancien, transform, crs, shape_hw = lire_bande_et_masque_nan(
-    tif_ancien_path
-)
-data_nouveau, nan_nouveau, _, crs_nouv, shape_nouv = lire_bande_et_masque_nan(
-    tif_nouveau_path
-)
+def separer_zones_vallee(grille_rgb, mnt, masque_bassin, masque_cours_eau, resolution_m,
+                         facteur_seuil_pente=1.0):
+    """Retourne (grille fond de vallée RGB, grille versants RGB)."""
+    pente_lit_ref = calculer_pente_reference_lit(mnt, masque_cours_eau, resolution_m)
+    seuil_pente = min(pente_lit_ref * facteur_seuil_pente, 0.30)
 
-if shape_hw != shape_nouv:
-    raise ValueError(
-        "Les grilles ancienne et nouvelle n'ont pas les mêmes dimensions !"
+    distances_px, indices = distance_transform_edt(~masque_cours_eau, return_indices=True)
+    distance_m = distances_px * resolution_m
+    denivele = np.maximum(0.0, mnt - mnt[indices[0], indices[1]])
+    pente_transversale = np.divide(denivele, distance_m, out=np.zeros_like(denivele), where=distance_m > 0)
+
+    masque_fond = masque_bassin & (pente_transversale <= seuil_pente)
+    masque_versant = masque_bassin & ~masque_fond
+
+    return grille_rgb * masque_fond[..., None], grille_rgb * masque_versant[..., None]
+
+
+def _ecrire_rgb(chemin, grille_rgb, masque_bassin, profil, en_float32_nan):
+    if en_float32_nan:
+        data = grille_rgb.astype(np.float32)
+        data[~masque_bassin] = np.nan
+        profil = {**profil, "dtype": "float32", "nodata": np.nan}
+    else:
+        data = grille_rgb
+        profil = {**profil, "dtype": "uint8", "nodata": None}
+    profil.update(driver="GTiff", count=3, compress="lzw")
+    with rasterio.open(chemin, "w", **profil) as dst:
+        dst.write(np.moveaxis(data, -1, 0))
+
+
+def sauvegarder_png_fond_versant(grille_fond_rgb, grille_versant_rgb, masque_bassin,
+                                  chemins_png, titre=""):
+    """Enregistre un PNG comparant Fond de vallée (classes RGB) et Versants (classes RGB)."""
+    fond_vis = grille_fond_rgb.astype(np.float32) / 255.0
+    versant_vis = grille_versant_rgb.astype(np.float32) / 255.0
+    fond_vis[~masque_bassin] = 0.90
+    versant_vis[~masque_bassin] = 0.90
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
+    if titre:
+        fig.suptitle(titre, fontsize=12, fontweight="bold")
+
+    axes[0].imshow(fond_vis)
+    axes[0].set_title("Fond de vallée (classes RGB)")
+    axes[0].axis("off")
+
+    axes[1].imshow(versant_vis)
+    axes[1].set_title("Versants (classes RGB)")
+    axes[1].axis("off")
+
+    plt.tight_layout()
+    for chemin_png in chemins_png:
+        Path(chemin_png).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(chemin_png, dpi=180, bbox_inches="tight")
+
+    if P1_AFFICHER_PNG:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def traiter_fichier_tif(chemin_classes, chemin_mnt, cache_mnt=None):
+    """Produit 2 grilles RGB (.tif) + image PNG séparant fond de vallée et versants."""
+    grille_rgb, profil_ref, resolution_m = charger_grille_rgb(chemin_classes)
+    mnt = charger_mnt_aligne(chemin_mnt, profil_ref, cache_mnt=cache_mnt)
+    masque_bassin = np.isfinite(mnt)
+    if not masque_bassin.any():
+        raise ValueError(f"Le MNT {chemin_mnt.name} ne recouvre pas {chemin_classes.name}.")
+
+    masque_cours_eau = extraire_masque_cours_eau(grille_rgb, mnt, masque_bassin, P1_RGB_EAU)
+    grille_fond, grille_versant = separer_zones_vallee(
+        grille_rgb, mnt, masque_bassin, masque_cours_eau, resolution_m, P1_FACTEUR_SEUIL_PENTE
     )
 
-gdf_bv = gpd.read_file(shp_path)
-if crs is not None and gdf_bv.crs != crs:
-    gdf_bv = gdf_bv.to_crs(crs)
+    stem = chemin_classes.stem
+    chemin_fond = P1_DOSSIER_SORTIE / f"{stem}_fond_vallee_rgb.tif"
+    chemin_versant = P1_DOSSIER_SORTIE / f"{stem}_versants_rgb.tif"
+    _ecrire_rgb(chemin_fond, grille_fond, masque_bassin, profil_ref, P1_RGB_EN_FLOAT32_NAN)
+    _ecrire_rgb(chemin_versant, grille_versant, masque_bassin, profil_ref, P1_RGB_EN_FLOAT32_NAN)
 
-dans_bv = ~geometry_mask(
-    geometries=gdf_bv.geometry,
-    out_shape=shape_hw,
-    transform=transform,
-    invert=False,
-)
+    chemins_png = []
+    if P1_SAUVEGARDER_PNG:
+        chemins_png.append(P1_DOSSIER_SORTIE / f"{stem}_fond_vallee_vs_versants.png")
+    if P1_SAUVEGARDER_PNG_DANS_DOSSIER_ENTREE:
+        chemins_png.append(chemin_classes.parent / f"{stem}_fond_vallee_vs_versants.png")
 
-# Identification explicite de la classe de chaque pixel (i, j)
-classe_ancien = identifier_classe_grille_1d(
-    data_ancien, nan_ancien, CODES_CLASSES
-)
-classe_nouveau = identifier_classe_grille_1d(
-    data_nouveau, nan_nouveau, CODES_CLASSES
-)
+    if chemins_png:
+        sauvegarder_png_fond_versant(
+            grille_fond, grille_versant, masque_bassin, chemins_png, titre=chemin_classes.name
+        )
 
-# Classes valides explicites (incluant 'eau' et 'autres')
-classes_valides = set(CODES_CLASSES.keys())
-est_valide_ancien = np.isin(classe_ancien, list(classes_valides))
-est_valide_nouveau = np.isin(classe_nouveau, list(classes_valides))
-valide_both = est_valide_ancien & est_valide_nouveau
-
-# =====================================================================
-# 5. GÉNÉRATION ET AFFICHAGE DES CARTES DE CHANGEMENT (ONGLET PLOTS)
-# =====================================================================
-cartes_changement = {}
-transitions_detaillees = {}
-
-for classe_cible in CLASSES_CHANGEMENT:
-    # Initialisation en blanc pour les pixels du BV non concernés par bleu/rouge/vert ou NaN
-    grille_change = np.broadcast_to(
-        COULEUR_BLANC, (shape_hw[0], shape_hw[1], 3)
-    ).copy()
-
-    # 1) Hors du bassin versant -> Gris
-    grille_change[~dans_bv] = COULEUR_HORS_BV
-
-    # 2) Dans le BV mais NaN (ou non-classe) sur l'ancienne et/ou la nouvelle -> Blanc
-    nan_dans_bv = dans_bv & (~valide_both)
-    grille_change[nan_dans_bv] = COULEUR_BLANC
-
-    # 3) Dans le BV et valide (incluant 'eau' et 'autres') sur les deux grilles
-    dans_bv_valide = dans_bv & valide_both
-    anc_cible = dans_bv_valide & (classe_ancien == classe_cible)
-    nouv_cible = dans_bv_valide & (classe_nouveau == classe_cible)
-
-    # Stable : classe_cible sur l'ancienne ET la nouvelle
-    mask_stable = anc_cible & nouv_cible
-
-    # Perte : classe_cible sur l'ancienne, et une autre classe valide sur la nouvelle
-    mask_perte = anc_cible & (~nouv_cible)
-
-    # Gain : une autre classe valide sur l'ancienne, et classe_cible sur la nouvelle
-    mask_gain = (~anc_cible) & nouv_cible
-
-    grille_change[mask_stable] = COULEUR_STABLE
-    grille_change[mask_perte] = COULEUR_PERTE
-    grille_change[mask_gain] = COULEUR_GAIN
-
-    cartes_changement[classe_cible] = grille_change
-
-    # Suivi détaillé des transitions impliquant 'eau' et 'autres' dans le BV
-    transitions_detaillees[classe_cible] = {
-        "perte_vers_eau": int(
-            np.sum(mask_perte & (classe_nouveau == "eau"))
-        ),
-        "perte_vers_autres": int(
-            np.sum(mask_perte & (classe_nouveau == "autres"))
-        ),
-        "gain_depuis_eau": int(
-            np.sum(mask_gain & (classe_ancien == "eau"))
-        ),
-        "gain_depuis_autres": int(
-            np.sum(mask_gain & (classe_ancien == "autres"))
-        ),
+    return {
+        "fond_tif": chemin_fond,
+        "versants_tif": chemin_versant,
+        "png": chemins_png,
     }
 
-    # Affichage dans l'onglet Plots de Spyder avec légende
-    fig, ax = plt.subplots(figsize=(8, 8))
-    ax.imshow(grille_change)
-    ax.set_title(f"Carte de changement - {classe_cible}")
-    ax.set_xlabel("Colonne (j)")
-    ax.set_ylabel("Ligne (i)")
+
+def programme1_separer_zones():
+    """Traite tous les .tif et retourne {nom_carte: {'fond_tif': ..., 'versants_tif': ..., 'png': [...]}}."""
+    P1_DOSSIER_SORTIE.mkdir(parents=True, exist_ok=True)
+    sorties_par_carte = {}
+    cache_mnt = {}
+    for fichier in sorted(P1_DOSSIER_ENTREE.glob("*.tif")):
+        nom = fichier.stem.lower()
+        if nom.endswith("_fond_vallee_rgb") or nom.endswith("_versants_rgb"):
+            continue
+        mnt_choisi = next((mnt for mot, mnt in P1_MNT_PAR_MOT_CLE.items() if mot in nom), None)
+        if mnt_choisi is None:
+            continue
+        sorties_par_carte[fichier.stem] = traiter_fichier_tif(fichier, mnt_choisi, cache_mnt=cache_mnt)
+    return sorties_par_carte
+
+
+
+# 3. PROGRAMME 2 : STATISTIQUES ET 4 GRAPHIQUES 
+# Remarque : on aurait pu modifier ce programme pour comparer toutes les cartes des classes une à une 
+# année par année en séparant les bassins versants et en créant de nombreux histogrammes
+
+def _cle(r, g, b):
+    return (int(r) << 16) | (int(g) << 8) | int(b)
+
+
+def charger_grille_rgb_zones(chemin):
+    """Charge un GeoTIFF RGB (sortie du programme 1) en (H, W, 3) uint8. NaN -> noir."""
+    with rasterio.open(chemin) as src:
+        if src.count < 3:
+            raise ValueError(f"{chemin} doit avoir 3 bandes RGB.")
+        rgb = src.read([1, 2, 3])
+    if np.issubdtype(rgb.dtype, np.floating):
+        rgb = np.nan_to_num(rgb)
+    return np.ascontiguousarray(np.moveaxis(rgb, 0, -1)).astype(np.uint8)
+
+
+def trouver_fichier(dossier, annee, mot_cle, suffixe):
+    """Trouve le .tif dont le nom contient l'année et le mot-clé et finit par `suffixe`."""
+    for f in sorted(dossier.glob("*.tif")):
+        nom = f.stem.lower()
+        if str(annee) in nom and mot_cle in nom and nom.endswith(suffixe):
+            return f
+    raise FileNotFoundError(f"Aucun fichier '*{annee}*{mot_cle}*{suffixe}.tif' dans {dossier}")
+
+
+def calculer_pourcentages(grilles, palette=CLASSES_RGB):
+    """% de chaque classe par grille, sur les pixels non noirs (noir = hors zone)."""
+    lignes = {}
+    for nom, grille in grilles.items():
+        valide = grille.any(axis=2)
+        nb_valides = int(np.count_nonzero(valide))
+        if nb_valides == 0:
+            raise ValueError(f"Aucun pixel valide dans la grille '{nom}'.")
+
+        cles = (
+            (grille[:, :, 0].astype(np.uint32) << 16)
+            | (grille[:, :, 1].astype(np.uint32) << 8)
+            | grille[:, :, 2]
+        )
+        valeurs, effectifs = np.unique(cles[valide], return_counts=True)
+        comptes = dict(zip(valeurs.tolist(), effectifs.tolist()))
+        lignes[nom] = {
+            classe: 100.0 * comptes.get(_cle(*rgb), 0) / nb_valides for classe, rgb in palette.items()
+        }
+    return pd.DataFrame.from_dict(lignes, orient="index")[list(palette)]
+
+
+def tracer_barres(df, titre, chemin_png=None, afficher=True, couleurs=COULEURS_GRAPHIQUE):
+    """Histogramme empilé des pourcentages (une barre par ligne de `df`)."""
+    fig, ax = plt.subplots(figsize=(max(7.5, 1.5 * len(df)), 5.2))
+    x = np.arange(len(df))
+    cumul = np.zeros(len(df))
+
+    for classe in df.columns:
+        valeurs = df[classe].to_numpy(dtype=float)
+        barres = ax.bar(x, valeurs, bottom=cumul, width=0.52, label=classe,
+                        color=couleurs.get(classe), edgecolor="white", linewidth=0.7)
+        for rect, val, base in zip(barres, valeurs, cumul):
+            if val >= 5.0:
+                ax.text(rect.get_x() + rect.get_width() / 2, base + val / 2, f"{val:.1f}%",
+                        ha="center", va="center", fontsize=8.5, fontweight="bold",
+                        color="white" if classe in ("Eau", "Forêt") else "#1A1A1A")
+        cumul += valeurs
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(df.index, rotation=15, ha="right", fontsize=9.5)
+    ax.set_ylabel("Part des pixels valides (%)", fontsize=10.5)
+    ax.set_ylim(0, max(100.0, cumul.max() * 1.03))
+    ax.set_title(titre, fontsize=11.5, fontweight="bold", pad=12)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(title="Classes", bbox_to_anchor=(1.02, 1), loc="upper left", frameon=False)
+    plt.tight_layout()
+
+    if chemin_png is not None:
+        fig.savefig(chemin_png, dpi=300, bbox_inches="tight")
+    if afficher:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def generer_les_4_graphiques(fonds, versants):
+    """`fonds` et `versants` : dict {(bassin, date): grille RGB}. Retourne 4 DataFrames."""
+    sortie = Path(P2_DOSSIER_EXPORT)
+    sortie.mkdir(parents=True, exist_ok=True)
+    dates = P2_DATES
+    tableaux = {}
+
+    for i, bassin in enumerate(P2_BASSINS, start=1):
+        grilles = {f"{bassin} {d}": fonds[(bassin, d)] + versants[(bassin, d)] for d in dates}
+        df = calculer_pourcentages(grilles)
+        tableaux[f"bassin{i}_1984_2024"] = df
+        tracer_barres(df, f"{bassin} — Comparaison {dates[0]} vs {dates[-1]} (%)",
+                      sortie / f"{i}_{bassin.lower()}_1984_vs_2024.png", P2_AFFICHER)
+
+    for i, bassin in enumerate(P2_BASSINS, start=1):
+        grilles = {}
+        for d in dates:
+            grilles[f"{d} - Fond de vallée"] = fonds[(bassin, d)]
+            grilles[f"{d} - Versant"] = versants[(bassin, d)]
+        df = calculer_pourcentages(grilles)
+        tableaux[f"bassin{i}_fond_versant_dates"] = df
+        tracer_barres(df, f"{bassin} — Fond de vallée vs Versant ({' et '.join(dates)}) (%)",
+                      sortie / f"{i + 2}_{bassin.lower()}_fond_vs_versant.png", P2_AFFICHER)
+
+    for cle, df in tableaux.items():
+        df.to_csv(sortie / f"{cle}.csv", sep=";", decimal=",")
+    return tableaux
+
+
+def programme2_graphiques():
+    fonds, versants = {}, {}
+    for bassin, mot_cle in P2_BASSINS.items():
+        for date in P2_DATES:
+            fonds[(bassin, date)] = charger_grille_rgb_zones(
+                trouver_fichier(P2_DOSSIER_ZONES, date, mot_cle, "_fond_vallee_rgb"))
+            versants[(bassin, date)] = charger_grille_rgb_zones(
+                trouver_fichier(P2_DOSSIER_ZONES, date, mot_cle, "_versants_rgb"))
+
+    tableaux = generer_les_4_graphiques(fonds, versants)
+    for nom, df in tableaux.items():
+        print(f"\n--- {nom} ---")
+        print(df.round(2))
+    return tableaux
+
+
+
+# 4. PROGRAMME 3 : CARTES DE CHANGEMENT (OSSAU ET MAULEON)
+
+def lire_raster(path_tif):
+    """Lit un raster 1 bande -> (données, masque NoData/NaN, transform, crs)."""
+    with rasterio.open(path_tif) as src:
+        if src.count != 1:
+            raise ValueError(f"{path_tif} contient {src.count} bandes (1 attendue).")
+        masque = src.read(1, masked=True)
+        data = np.ma.getdata(masque)
+        nan_mask = np.ma.getmaskarray(masque).copy()
+        if np.issubdtype(data.dtype, np.floating):
+            nan_mask |= np.isnan(data)
+        return data, nan_mask, src.transform, src.crs
+
+
+def _filtrer_geometries_bassin(gdf_bv, mot_cle_shp):
+    """Filtre les entités du shapefile correspondant au bassin si un champ textuel matche."""
+    if not mot_cle_shp or gdf_bv.empty:
+        return gdf_bv
+    mot = mot_cle_shp.lower()
+    for col in gdf_bv.columns:
+        if col == gdf_bv.geometry.name:
+            continue
+        masque = gdf_bv[col].astype(str).str.lower().str.contains(mot, na=False)
+        if masque.any():
+            return gdf_bv[masque]
+    return gdf_bv
+
+
+def _calculer_changement_bassin(nom_bassin, cfg_bassin, gdf_bv_base):
+    """Calcule et affiche les cartes de changement pour un bassin donné."""
+    data_ancien, nan_ancien, transform, crs = lire_raster(cfg_bassin["ancien"])
+    data_nouveau, nan_nouveau, transform_nouv, crs_nouv = lire_raster(cfg_bassin["nouveau"])
+
+    if data_ancien.shape != data_nouveau.shape:
+        raise ValueError(f"[{nom_bassin}] Les deux grilles n'ont pas les mêmes dimensions !")
+    if transform != transform_nouv or crs != crs_nouv:
+        raise ValueError(f"[{nom_bassin}] Les deux grilles ne sont pas alignées (transform ou CRS différents) !")
+
+    shape_hw = data_ancien.shape
+    crs_cible = crs or CRS.from_epsg(EPSG_DEFAUT_L93)
+
+    gdf_bv = _filtrer_geometries_bassin(gdf_bv_base, cfg_bassin.get("mot_cle_shp"))
+    if gdf_bv.crs is None:
+        gdf_bv = gdf_bv.set_crs(crs_cible)
+    elif gdf_bv.crs != crs_cible:
+        gdf_bv = gdf_bv.to_crs(crs_cible)
+
+    dans_bv = geometry_mask(gdf_bv.geometry, out_shape=shape_hw, transform=transform,
+                            invert=True, all_touched=False)
+
+    codes_valides = list(CODES_CLASSES.values())
+    valide_both = (
+        ~nan_ancien & ~nan_nouveau
+        & np.isin(data_ancien, codes_valides)
+        & np.isin(data_nouveau, codes_valides)
+    )
+    dans_bv_valide = dans_bv & valide_both
+
+    nouv_eau = data_nouveau == CODES_CLASSES["eau"]
+    nouv_autres = data_nouveau == CODES_CLASSES["autres"]
+    anc_eau = data_ancien == CODES_CLASSES["eau"]
+    anc_autres = data_ancien == CODES_CLASSES["autres"]
+
+    ouest, sud, est, nord = array_bounds(shape_hw[0], shape_hw[1], transform)
+    extent = (ouest, est, sud, nord)
 
     legende = [
         mpatches.Patch(color=COULEUR_STABLE / 255.0, label="Stable (Bleu)"),
         mpatches.Patch(color=COULEUR_PERTE / 255.0, label="Perte (Rouge)"),
         mpatches.Patch(color=COULEUR_GAIN / 255.0, label="Gain (Vert)"),
-        mpatches.Patch(
-            color=COULEUR_BLANC / 255.0, label="NaN / Autres dans BV (Blanc)"
-        ),
+        mpatches.Patch(color=COULEUR_BLANC / 255.0, label="NaN / Autres dans BV (Blanc)"),
         mpatches.Patch(color=COULEUR_HORS_BV / 255.0, label="Hors BV (Gris)"),
     ]
-    ax.legend(handles=legende, loc="upper right", fontsize=8, framealpha=0.9)
+
+    cartes_bassin = {}
+    transitions_bassin = {}
+
+    for classe_cible in CLASSES_CHANGEMENT:
+        code = CODES_CLASSES[classe_cible]
+
+        anc_cible = dans_bv_valide & (data_ancien == code)
+        nouv_cible = dans_bv_valide & (data_nouveau == code)
+
+        mask_stable = anc_cible & nouv_cible
+        mask_perte = anc_cible & ~nouv_cible
+        mask_gain = nouv_cible & ~anc_cible
+
+        img = np.full((*shape_hw, 3), 255, dtype=np.uint8)
+        img[~dans_bv] = COULEUR_HORS_BV
+        img[mask_stable] = COULEUR_STABLE
+        img[mask_perte] = COULEUR_PERTE
+        img[mask_gain] = COULEUR_GAIN
+        cartes_bassin[classe_cible] = img
+
+        transitions_bassin[classe_cible] = {
+            "perte_vers_eau": int(np.count_nonzero(mask_perte & nouv_eau)),
+            "perte_vers_autres": int(np.count_nonzero(mask_perte & nouv_autres)),
+            "gain_depuis_eau": int(np.count_nonzero(mask_gain & anc_eau)),
+            "gain_depuis_autres": int(np.count_nonzero(mask_gain & anc_autres)),
+        }
+
+        fig, ax = plt.subplots(figsize=(8, 8))
+        ax.imshow(img, extent=extent)
+        ax.set_title(f"Carte de changement ({nom_bassin}) - {classe_cible}")
+        ax.set_xlabel("X")
+        ax.set_ylabel("Y")
+        ax.legend(handles=legende, loc="upper right", fontsize=8, framealpha=0.9)
+        plt.tight_layout()
+        plt.show()
+
+        print(f"--- {nom_bassin} | {classe_cible} ---")
+        print(f"Stable : {np.count_nonzero(mask_stable)} px | Perte : {np.count_nonzero(mask_perte)} px"
+              f" | Gain : {np.count_nonzero(mask_gain)} px")
+        print(transitions_bassin[classe_cible])
+
+    return cartes_bassin, transitions_bassin
+
+
+def programme3_cartes_changement():
+    gdf_bv_base = gpd.read_file(P3_SHP_PATH)
+    cartes_changement = {}
+    transitions_detaillees = {}
+
+    for nom_bassin, cfg_bassin in P3_BASSINS_CHANGEMENT.items():
+        try:
+            cartes_changement[nom_bassin], transitions_detaillees[nom_bassin] = (
+                _calculer_changement_bassin(nom_bassin, cfg_bassin, gdf_bv_base)
+            )
+        except Exception as exc:
+            print(f"Attention ({nom_bassin}) : {exc}")
+
+    return cartes_changement, transitions_detaillees
+
+
+
+# 5. PROGRAMME 4 : MATRICES DE CONFUSION (1990, 2000, 2006, 2012, 2018)
+
+def _trouver_tif_annee(annee):
+    """Cherche le .tif correspondant à `annee` et au bassin cible."""
+    annee_str = str(annee)
+    suffixe_2d = annee_str[-2:]
+    for p in sorted(P4_DOSSIER_TIF.glob("*.tif")):
+        nom = p.stem.lower()
+        if "_fond_vallee_rgb" in nom or "_versants_rgb" in nom:
+            continue
+        if P4_BASSIN_MOT_CLE and P4_BASSIN_MOT_CLE.lower() not in nom:
+            continue
+        if annee_str in nom or f"clc{suffixe_2d}" in nom:
+            return p
+    raise FileNotFoundError(f"Aucun .tif trouvé pour l'année {annee} dans {P4_DOSSIER_TIF}.")
+
+
+def _trouver_shp_clc_annee(annee):
+    """Cherche le shapefile CLC correspondant à `annee`."""
+    annee_str = str(annee)
+    suffixe_2d = annee_str[-2:]
+    for p in sorted(P4_DOSSIER_CLC.rglob("*.shp")):
+        nom = p.stem.lower()
+        parent = str(p.parent).lower()
+        if P4_BASSIN_MOT_CLE and P4_BASSIN_MOT_CLE.lower() not in f"{nom}_{parent}":
+            continue
+        if annee_str in f"{nom}_{parent}" or suffixe_2d in nom:
+            return p
+    raise FileNotFoundError(f"Aucun .shp CLC trouvé pour l'année {annee} dans {P4_DOSSIER_CLC}.")
+
+
+def _detecter_champ_clc(gdf, annee):
+    """Détecte automatiquement le champ de code CLC dans le GeoDataFrame."""
+    if P4_CLC_CODE_FIELD and P4_CLC_CODE_FIELD in gdf.columns:
+        return P4_CLC_CODE_FIELD
+    suffixe_2d = str(annee)[-2:]
+    candidats = [f"CODE_{suffixe_2d}", f"code_{suffixe_2d}", "CODE_CLC", "code_clc", "CODE_18", "code_18"]
+    for col in candidats:
+        if col in gdf.columns:
+            return col
+    for col in gdf.columns:
+        if "code" in col.lower() or "clc" in col.lower():
+            return col
+    raise KeyError(f"Champ de code CLC introuvable pour {annee}. Colonnes : {list(gdf.columns)}")
+
+
+def _tracer_figure_matrice_confusion(cm_df, annee, exactitude, chemin_png=None):
+    """Trace une figure lisible de la matrice de confusion (effectifs + % par ligne TIF)."""
+    valeurs = cm_df.to_numpy(dtype=float)
+    totaux_lignes = valeurs.sum(axis=1, keepdims=True)
+    pourcentages = np.divide(valeurs * 100.0, totaux_lignes, out=np.zeros_like(valeurs), where=totaux_lignes > 0)
+
+    fig, ax = plt.subplots(figsize=(8.8, 6.8))
+    im = ax.imshow(pourcentages, cmap="Blues", vmin=0.0, vmax=100.0)
+
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("Part de la ligne TIF (%)", fontsize=10)
+
+    ax.set_xticks(np.arange(len(cm_df.columns)))
+    ax.set_yticks(np.arange(len(cm_df.index)))
+    ax.set_xticklabels(cm_df.columns, rotation=20, ha="right", fontsize=9.5)
+    ax.set_yticklabels(cm_df.index, fontsize=9.5)
+    ax.set_title(
+        f"Matrice de confusion {annee} — Exactitude globale : {exactitude:.2%}",
+        fontsize=11.5, fontweight="bold", pad=12,
+    )
+
+    seuil = 50.0
+    for i in range(valeurs.shape[0]):
+        for j in range(valeurs.shape[1]):
+            nb = int(valeurs[i, j])
+            pct = pourcentages[i, j]
+            couleur_texte = "white" if pct >= seuil else "#1A1A1A"
+            ax.text(
+                j, i, f"{nb:,}\n({pct:.1f}%)".replace(",", " "),
+                ha="center", va="center", fontsize=8.2,
+                fontweight="bold" if i == j else "normal",
+                color=couleur_texte,
+            )
+
     plt.tight_layout()
-    plt.show()
+    if chemin_png is not None and P4_SAUVEGARDER_FIGURES:
+        Path(chemin_png).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(chemin_png, dpi=220, bbox_inches="tight")
 
-    print(f"--- {classe_cible} ---")
-    print(transitions_detaillees[classe_cible])
-##
-#Programme 4 Matrice de confusion
-##
-
-import geopandas as gpd
-import numpy as np
-import pandas as pd
-from rasterio.features import rasterize
-from sklearn.metrics import classification_report, confusion_matrix
-
-# 1. Chemins des fichiers d'entrée
-TIF_PATH = (r"H:\TD_info\donnees\test\2023_ossau_classes_rgb.tif")
-SHP_PATH = (r"H:\TD_info\donnees\CLC\CLC_L93_triés\00\CLC00_par_bassin\CLC00_Ossau_Oloron.shp")
-CLC_CODE_FIELD = "CODE_00"  # À adapter au nom du champ dans votre .shp (ex: "CODE_CLC", "code_18")
-
-# 2. Ordre des classes (indices 0 à 4)
-CLASSES = [
-    "Eau",
-    "Roche / sol nu",
-    "Végétation rase",
-    "Forêt",
-    "Autres",
-]
-
-# RGB -> index de classe (0..4)
-RGB_TO_CLASS = {
-    (0, 0, 255): 0,      # Eau
-    (255, 255, 0): 1,    # Roche / sol nu
-    (144, 238, 144): 2,  # Végétation rase
-    (0, 100, 0): 3,      # Forêt
-    (255, 0, 0): 4,      # Autres
-}
-
-# Codes CLC (niveaux 3 et 4 DOM) -> index de classe (0..4)
-CLC_TO_CLASS = {
-    # Eau -> 0
-    "511": 0, "5111": 0, "5112": 0,
-    "512": 0, "521": 0, "522": 0, "523": 0,
-
-    # Roche / sol nu -> 1
-    "331": 1, "332": 1, "335": 1,
-
-    # Végétation rase -> 2
-    "141": 2, "142": 2,
-    "211": 2, "2111": 2, "2112": 2,
-    "212": 2, "213": 2, "221": 2,
-    "222": 2, "2221": 2, "2222": 2, "2223": 2, "2224": 2,
-    "223": 2, "231": 2, "241": 2, "242": 2, "243": 2, "244": 2,
-    "321": 2, "322": 2, "323": 2, "324": 2, "333": 2,
-    "411": 2, "412": 2, "421": 2, "422": 2, "423": 2,
-
-    # Forêt -> 3
-    "311": 3, "3111": 3, "3112": 3,
-    "312": 3, "313": 3,
-
-    # Autres -> 4
-    "111": 4, "112": 4, "121": 4, "122": 4, "123": 4, "124": 4,
-    "131": 4, "132": 4, "133": 4, "334": 4,
-}
+    if P4_AFFICHER_FIGURES:
+        plt.show()
+    else:
+        plt.close(fig)
 
 
-def normalize_clc_code(val) -> str:
-    """Normalise un code CLC (ex: 311, 311.0, '0311' ou '311') en chaîne sans décimale."""
-    if pd.isna(val):
-        return ""
-    s = str(val).strip()
-    if s.endswith(".0"):
-        s = s[:-2]
-    return s
+def _calculer_matrice_une_annee(annee, chemin_tif, chemin_shp):
+    """Calcule la matrice de confusion, les métriques et la figure pour une année donnée."""
+    n = len(P4_CLASSES)
 
+    with rasterio.open(chemin_tif) as src:
+        tif_crs = src.crs or CRS.from_epsg(EPSG_DEFAUT_L93)
+        transform, out_shape = src.transform, src.shape
+        tif_idx = np.full(out_shape, -1, dtype=np.int16)
 
-def main():
-    with rasterio.open(TIF_PATH) as src:
-        if src.count < 3:
-            raise ValueError("Le fichier .tif doit contenir au moins 3 bandes RGB.")
+        if src.count >= 3:
+            rgb = src.read([1, 2, 3])
+            if np.issubdtype(rgb.dtype, np.floating):
+                rgb = np.nan_to_num(rgb)
+            rgb = rgb.astype(np.int32)
+            cle = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+            for (r, g, b), class_id in P4_RGB_TO_CLASS.items():
+                tif_idx[cle == ((r << 16) | (g << 8) | b)] = class_id
+        else:
+            bande = src.read(1, masked=True)
+            data, nodata = np.ma.getdata(bande), np.ma.getmaskarray(bande)
+            for code, class_id in P4_CODE_TO_CLASS.items():
+                tif_idx[(data == code) & ~nodata] = class_id
 
-        # Lecture des 3 premières bandes RGB -> forme (H, W, 3)
-        rgb = np.dstack([src.read(1), src.read(2), src.read(3)])
-        tif_crs = src.crs
-        transform = src.transform
-        out_shape = (src.height, src.width)
-
-    # Conversion de la grille RGB en tableau d'indices (0..4), -1 si couleur non prévue
-    tif_idx = np.full(out_shape, -1, dtype=np.int16)
-    for rgb_tuple, class_id in RGB_TO_CLASS.items():
-        mask = np.all(rgb == np.array(rgb_tuple, dtype=rgb.dtype), axis=-1)
-        tif_idx[mask] = class_id
-
-    # Chargement et reprojection du shapefile sur le CRS du .tif
-    gdf = gpd.read_file(SHP_PATH)
-    if gdf.crs != tif_crs:
+    gdf = gpd.read_file(chemin_shp)
+    if gdf.crs is None:
+        gdf = gdf.set_crs(tif_crs)
+    elif gdf.crs != tif_crs:
         gdf = gdf.to_crs(tif_crs)
 
-    gdf["_code_norm"] = gdf[CLC_CODE_FIELD].apply(normalize_clc_code)
-    gdf["_class_id"] = gdf["_code_norm"].map(CLC_TO_CLASS)
+    champ_code = _detecter_champ_clc(gdf, annee)
+    codes = pd.to_numeric(gdf[champ_code], errors="coerce")
+    class_ids = codes.map(lambda v: P4_CLC_TO_CLASS.get(int(v)) if pd.notna(v) else np.nan)
+    garde = class_ids.notna() & gdf.geometry.notna() & ~gdf.geometry.is_empty
+    if not garde.any():
+        raise ValueError(f"Aucun polygone CLC reconnu pour {annee} dans '{champ_code}'.")
 
-    # Conservation des géométries valides avec un code CLC reconnu
-    gdf_valid = gdf.dropna(subset=["_class_id", "geometry"]).copy()
-    gdf_valid["_class_id"] = gdf_valid["_class_id"].astype(np.int16)
-
-    # Rasterisation du .shp sur la grille exacte du .tif (-1 = hors polygone / non couvert)
-    shapes = (
-        (geom, int(cid))
-        for geom, cid in zip(gdf_valid.geometry, gdf_valid["_class_id"])
-        if geom is not None and not geom.is_empty
-    )
     clc_idx = rasterize(
-        shapes=shapes,
+        shapes=list(zip(gdf.geometry[garde], class_ids[garde].astype(int))),
         out_shape=out_shape,
         transform=transform,
         fill=-1,
-        dtype=np.int16,
-        all_touched=False,  # Mettre True si vous voulez inclure les pixels effleurés par un bord
+        dtype="int16",
+        all_touched=False,
     )
 
-    # Comparaison pixel par pixel uniquement sur les pixels valides dans les deux couches
-    valid_mask = (tif_idx >= 0) & (clc_idx >= 0)
-    y_pred = tif_idx[valid_mask]
-    y_true = clc_idx[valid_mask]
+    valid = (tif_idx >= 0) & (clc_idx >= 0)
+    if not valid.any():
+        raise ValueError(f"Aucun pixel commun valide pour {annee} entre {chemin_tif.name} et {chemin_shp.name}.")
 
-    cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2, 3, 4])
-    # Note : sklearn.metrics.confusion_matrix(y_true, y_pred) place y_true en lignes
-    # et y_pred en colonnes. On transpose (cm.T) pour avoir TIF en lignes et CLC en colonnes.
-    cm_tif_rows = pd.DataFrame(
+    y_pred = tif_idx[valid].astype(np.intp)
+    y_true = clc_idx[valid].astype(np.intp)
+
+    cm = np.bincount(y_true * n + y_pred, minlength=n * n).reshape(n, n)
+    cm_tif_lignes = pd.DataFrame(
         cm.T,
-        index=[f"TIF: {c}" for c in CLASSES],
-        columns=[f"CLC: {c}" for c in CLASSES],
+        index=[f"TIF: {c}" for c in P4_CLASSES],
+        columns=[f"CLC: {c}" for c in P4_CLASSES],
     )
 
-    print(f"Pixels comparés : {valid_mask.sum()} / {tif_idx.size}")
-    print("\nMatrice de confusion (Lignes = Carte .tif, Colonnes = CLC .shp) :")
-    print(cm_tif_rows)
+    vrais_positifs = np.diag(cm).astype(float)
+    effectif_clc = cm.sum(axis=1)
+    effectif_tif = cm.sum(axis=0)
+    precision = np.divide(vrais_positifs, effectif_tif, out=np.zeros(n), where=effectif_tif > 0)
+    rappel = np.divide(vrais_positifs, effectif_clc, out=np.zeros(n), where=effectif_clc > 0)
+    somme_pr = precision + rappel
+    f1 = np.divide(2 * precision * rappel, somme_pr, out=np.zeros(n), where=somme_pr > 0)
+    exactitude = float(vrais_positifs.sum() / cm.sum())
 
-    print("\nMétriques détaillées (référence = CLC .shp, prédiction = Carte .tif) :")
-    print(classification_report(y_true, y_pred, target_names=CLASSES, digits=4, zero_division=0))
+    rapport = pd.DataFrame(
+        {
+            "précision": precision,
+            "rappel": rappel,
+            "f1-score": f1,
+            "effectif_clc": effectif_clc,
+            "exactitude_globale": exactitude,
+        },
+        index=P4_CLASSES,
+    )
+
+    P4_DOSSIER_SORTIE.mkdir(parents=True, exist_ok=True)
+    cm_tif_lignes.to_csv(P4_DOSSIER_SORTIE / f"matrice_confusion_{annee}.csv", sep=";")
+    rapport.to_csv(P4_DOSSIER_SORTIE / f"metriques_{annee}.csv", sep=";")
+    _tracer_figure_matrice_confusion(
+        cm_tif_lignes,
+        annee=annee,
+        exactitude=exactitude,
+        chemin_png=P4_DOSSIER_SORTIE / f"matrice_confusion_{annee}.png",
+    )
+
+    print(f"\n=== Année {annee} ({chemin_tif.name} vs {chemin_shp.name}) | Exactitude : {exactitude:.4f} ===")
+    print(cm_tif_lignes)
+    return cm_tif_lignes
 
 
-if __name__ == "__main__":
-    main()
-    
-# Programme 5 du graphique de l'evolution de NDVI avec les évenement 
+def programme4_matrice_confusion(annees=P4_ANNEES):
+    """Calcule, affiche et sauvegarde les matrices de confusion pour 1990, 2000, 2006, 2012 et 2018."""
+    matrices = {}
+    for annee in annees:
+        try:
+            tif_p = _trouver_tif_annee(annee)
+            shp_p = _trouver_shp_clc_annee(annee)
+            matrices[annee] = _calculer_matrice_une_annee(annee, tif_p, shp_p)
+        except Exception as exc:
+            print(f"Attention ({annee}) : {exc}")
+    return matrices
 
-import glob
-import os
-import re
-import geopandas as gpd
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-from scipy.ndimage import uniform_filter
 
-# =====================================================================
-# 1. PARAMÈTRES À ADAPTER
-# =====================================================================
-dossier_tif = r"chemin/vers/dossier_ndvi"
-shp_paths = [
-    r"chemin/vers/evenements_1.shp",
-    r"chemin/vers/evenements_2.shp",
-]
 
-ANNEE_DEBUT = 1984
-ANNEE_FIN = 2024
-COLONNE_ANNEE_SHP = "annee"
-TAILLE_FENETRE = 5
-MAX_COURBES_AFFICHEES = 20
-
+# 6. PROGRAMME 5 : NDVI ET ÉVÉNEMENTS (FICHIERS .CSV DES DOSSIERS 64 ET ONF)
 
 def extraire_annee(nom_fichier):
-  """Extrait une année entre 1984 et 2024 depuis le nom d'un fichier .tif."""
-  matches = re.findall(r"(19\d{2}|20\d{2})", nom_fichier)
-  for m in matches:
-    yr = int(m)
-    if ANNEE_DEBUT <= yr <= ANNEE_FIN:
-      return yr
-  return None
+    """Première année comprise entre ANNEE_DEBUT et ANNEE_FIN dans le nom du fichier."""
+    for m in re.findall(r"(19\d{2}|20\d{2})", nom_fichier):
+        if ANNEE_DEBUT <= int(m) <= ANNEE_FIN:
+            return int(m)
+    return None
 
 
-def lire_ndvi_et_moyenne_voisinage(path_tif, taille_fenetre=5):
-  """Lit un raster NDVI et calcule la moyenne locale en ignorant les NaN/NoData."""
-  with rasterio.open(path_tif) as src:
-    arr = src.read(1).astype(np.float64)
-    nodata = src.nodata
-    transform = src.transform
-    crs = src.crs
-
-    mask_invalid = ~np.isfinite(arr)
-    if nodata is not None and np.isfinite(nodata):
-      mask_invalid |= np.isclose(arr, nodata)
-
-    arr_clean = np.where(mask_invalid, np.nan, arr)
-
-    valides = (~np.isnan(arr_clean)).astype(np.float64)
-    somme_valides = uniform_filter(
-        np.where(np.isnan(arr_clean), 0.0, arr_clean),
-        size=taille_fenetre,
-        mode="nearest",
-    )
-    compte_valides = uniform_filter(
-        valides, size=taille_fenetre, mode="nearest"
-    )
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-      moy_locale = np.where(
-          compte_valides > 0, somme_valides / compte_valides, np.nan
-      )
-
-  return moy_locale, transform, crs
+def _detecter_separateur(chemin_csv, encodage):
+    """
+    Détecte le séparateur d'un CSV d'après sa ligne d'en-tête (le caractère le plus
+    fréquent parmi ; , tabulation |). Évite toute erreur de séparateur, que le fichier
+    vienne du dossier 64 (une ligne par événement) ou du dossier ONF (champs entre
+    guillemets contenant des retours à la ligne).
+    """
+    with open(chemin_csv, "r", encoding=encodage, errors="replace", newline="") as f:
+        en_tete = f.readline()
+    comptes = {s: en_tete.count(s) for s in P5_SEPARATEURS_POSSIBLES}
+    meilleur = max(comptes, key=comptes.get)
+    return meilleur if comptes[meilleur] > 0 else P5_SEPARATEUR_CSV
 
 
-# =====================================================================
-# 2. CHARGEMENT DES GRILLES NDVI (1984 -> 2024)
-# =====================================================================
-fichiers_tif = sorted(glob.glob(os.path.join(dossier_tif, "*.tif")))
-ndvi_par_annee = {}
-transform_ref = None
-crs_ref = None
-shape_ref = None
+def _lire_csv_brut(chemin_csv):
+    """Lecture tolérante : encodage et séparateur détectés, lignes mal formées ignorées."""
+    derniere_erreur = None
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            sep = _detecter_separateur(chemin_csv, enc)
+            try:
+                df = pd.read_csv(chemin_csv, sep=sep, encoding=enc, low_memory=False)
+            except pd.errors.ParserError:
+                # Nombre de champs incohérent : moteur Python + lignes fautives ignorées
+                df = pd.read_csv(chemin_csv, sep=sep, encoding=enc, engine="python",
+                                 on_bad_lines="skip")
+                print(f"  Attention : lignes mal formées ignorées dans {chemin_csv.name}.")
+            df.columns = [str(c).strip().lstrip("\ufeff") for c in df.columns]
+            return df
+        except UnicodeDecodeError as e:
+            derniere_erreur = e
+    raise ValueError(f"Impossible de lire {chemin_csv} : {derniere_erreur}")
 
-for f in fichiers_tif:
-  yr = extraire_annee(os.path.basename(f))
-  if yr is not None:
-    moy_loc, tr, crs = lire_ndvi_et_moyenne_voisinage(
-        f, taille_fenetre=TAILLE_FENETRE
-    )
-    if shape_ref is None:
-      shape_ref = moy_loc.shape
-      transform_ref = tr
-      crs_ref = crs
-    elif moy_loc.shape != shape_ref:
-      raise ValueError(f"Dimension incompatible pour {f} : {moy_loc.shape}")
-    ndvi_par_annee[yr] = moy_loc
 
-annees_dispo = [
-    y for y in range(ANNEE_DEBUT, ANNEE_FIN + 1) if y in ndvi_par_annee
-]
-if not annees_dispo:
-  raise RuntimeError(
-      "Aucun fichier .tif correspondant à 1984-2024 n'a été trouvé."
-  )
+def _lire_csv_mouvements(chemin_csv):
+    """Lit un CSV de mouvements (format 64 ou ONF) -> DataFrame ['annee', 'x', 'y', 'epsg', 'bassin']."""
+    df = _lire_csv_brut(chemin_csv)
 
-annees_arr = np.array(annees_dispo)
-cube_ndvi = np.stack([ndvi_par_annee[y] for y in annees_dispo], axis=0)
-annee_to_idx = {y: idx for idx, y in enumerate(annees_dispo)}
+    # 1) Année : 'an_evt' (ONF) ou 'dateDebut' (64) ou année dans le nom du fichier
+    if "an_evt" in df.columns:
+        annees = pd.to_numeric(df["an_evt"], errors="coerce")
+    elif "dateDebut" in df.columns:
+        annees = pd.to_datetime(df["dateDebut"], format="%d/%m/%Y", errors="coerce").dt.year
+        if annees.isna().all():
+            annees = pd.to_datetime(df["dateDebut"], errors="coerce", dayfirst=True).dt.year
+    else:
+        annees = pd.Series(extraire_annee(chemin_csv.name), index=df.index)
 
-# =====================================================================
-# 3. CHARGEMENT DES 2 SHAPEFILES (LAMBERT 93) ET ASSOCIATION AUX PIXELS
-# =====================================================================
-gdfs = []
-for p in shp_paths:
-  gdf = gpd.read_file(p)
-  if gdf.crs is None:
-    gdf = gdf.set_crs(epsg=2154)
-  elif crs_ref is not None and gdf.crs != crs_ref:
-    gdf = gdf.to_crs(crs_ref)
-  gdfs.append(gdf)
+    # 2) Coordonnées : (X_L93, Y_L93) ONF, (xsaisi, ysaisi) 64, ... ou (lon, lat)
+    def num(col):
+        return pd.to_numeric(df[col].astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
-gdf_events = gpd.GeoDataFrame(
-    pd.concat(gdfs, ignore_index=True) if len(gdfs) > 1 else gdfs[0],
-    crs=gdfs[0].crs,
-)
+    if {"X_L93", "Y_L93"}.issubset(df.columns):
+        xs, ys, epsg = num("X_L93"), num("Y_L93"), pd.Series(2154, index=df.index)
+    elif {"x_l93", "y_l93"}.issubset(df.columns):
+        xs, ys, epsg = num("x_l93"), num("y_l93"), pd.Series(2154, index=df.index)
+    elif {"x", "y"}.issubset(df.columns):
+        xs, ys, epsg = num("x"), num("y"), pd.Series(2154, index=df.index)
+    elif {"xsaisi", "ysaisi"}.issubset(df.columns):
+        xs, ys = num("xsaisi"), num("ysaisi")
+        epsg = (pd.to_numeric(df["epsg"], errors="coerce").fillna(2154)
+                if "epsg" in df.columns else pd.Series(2154, index=df.index))
+    elif {"longitudeDoublePrec", "latitudeDoublePrec"}.issubset(df.columns):
+        xs, ys, epsg = num("longitudeDoublePrec"), num("latitudeDoublePrec"), pd.Series(4326, index=df.index)
+    else:
+        raise ValueError(f"Colonnes de coordonnées non reconnues dans {chemin_csv.name} : {list(df.columns)}")
 
-evenements_par_pixel = {}
+    # 3) Bassin : colonne 'nom_shp' (sinon nom du fichier) -> nom affiché
+    if "nom_shp" in df.columns:
+        brut = df["nom_shp"].astype(str)
+    else:
+        brut = pd.Series(chemin_csv.name, index=df.index)
+    bassin = brut.map(lambda t: next((nom for mot, nom in P5_NOMS_BASSINS.items() if mot in t.lower()), None))
+    bassin = bassin.fillna(pd.Series(
+        next((nom for mot, nom in P5_NOMS_BASSINS.items() if mot in chemin_csv.name.lower()), "Bassin inconnu"),
+        index=df.index))
 
-for _, row_shp in gdf_events.iterrows():
-  geom = row_shp.geometry
-  if geom is None or geom.is_empty:
-    continue
+    id_col = next((c for c in ("ev_code", "idMvt") if c in df.columns), None)
+    id_source = df[id_col].astype(str) if id_col else pd.Series(np.nan, index=df.index)
+    out = pd.DataFrame({"annee": annees, "x": xs, "y": ys, "epsg": epsg, "bassin": bassin,
+                        "id_source": id_source})
 
-  yr_event = int(row_shp[COLONNE_ANNEE_SHP])
-  if yr_event not in annee_to_idx:
-    continue
+    # 4) Exclusion des événements d'un bassin non traité (ex. Sainte-Engrâce / Licq)
+    exclus = pd.Series(False, index=df.index)
+    for col in ("nom_left", "nom_shp", "vallee"):
+        if col in df.columns:
+            txt = (df[col].astype(str).str.normalize("NFKD").str.encode("ascii", "ignore").str.decode("ascii")
+                   .str.lower().str.replace(r"[^a-z]", "", regex=True))
+            for mot in P5_BASSINS_EXCLUS:
+                exclus |= txt.str.contains(mot, na=False)
+    if exclus.any():
+        print(f"  {int(exclus.sum())} événements d'un bassin non traité exclus dans {chemin_csv.name}.")
+    out = out[~exclus]
 
-  pt = geom if geom.geom_type == "Point" else geom.centroid
-  col, row = ~transform_ref * (pt.x, pt.y)
-  r_idx, c_idx = int(np.floor(row)), int(np.floor(col))
+    out = out.dropna(subset=["annee", "x", "y"])
+    out["annee"] = out["annee"].astype(int)
+    out["epsg"] = out["epsg"].astype(int)
+    return out
 
-  if 0 <= r_idx < shape_ref[0] and 0 <= c_idx < shape_ref[1]:
-    evenements_par_pixel.setdefault((r_idx, c_idx), []).append(yr_event)
 
-for pix in evenements_par_pixel:
-  evenements_par_pixel[pix] = sorted(set(evenements_par_pixel[pix]))
+def _lister_csv(chemins):
+    """Fichiers .csv des dossiers (ou fichiers) indiqués."""
+    fichiers = []
+    for p in chemins:
+        p = Path(p)
+        if p.is_file() and p.suffix.lower() == ".csv":
+            fichiers.append(p)
+        elif p.is_dir():
+            fichiers.extend(sorted(p.rglob("*.csv")))
+        else:
+            print(f"Attention : {p} introuvable, ignoré.")
+    return fichiers
 
-print(
-    "Nombre de pixels uniques ayant subi >= 1 événement :"
-    f" {len(evenements_par_pixel)}"
-)
 
-# =====================================================================
-# 4. TRACÉ DES COURBES DANS SPYDER (ONGLET PLOTS)
-# =====================================================================
-fig, ax = plt.subplots(figsize=(11, 6))
+def charger_evenements():
+    """Concatène tous les événements des dossiers 64 et ONF (format différent, même sortie)."""
+    morceaux = []
+    for f in _lister_csv(P5_DOSSIERS_CSV):
+        try:
+            ev = _lire_csv_mouvements(f)
+        except ValueError as e:
+            print(f"Fichier ignoré : {e}")
+            continue
+        ev["source"] = f.parent.name + "/" + f.name
+        print(f"  {f.name} : {len(ev)} événements")
+        morceaux.append(ev)
+    if not morceaux:
+        raise RuntimeError(f"Aucun événement lu dans {P5_DOSSIERS_CSV}.")
+    ev = pd.concat(morceaux, ignore_index=True)
+    # Un même événement (même identifiant) lu dans plusieurs fichiers/dossiers n'est compté qu'une fois
+    doublons = ev["id_source"].notna() & ev.duplicated(subset=["id_source"], keep="first")
+    if doublons.any():
+        print(f"  {int(doublons.sum())} événements en double (même identifiant dans plusieurs fichiers) supprimés.")
+        ev = ev[~doublons]
+    ev = ev[(ev["annee"] >= ANNEE_DEBUT) & (ev["annee"] <= ANNEE_FIN)].reset_index(drop=True)
+    ev["id_evt"] = ev.index
+    return ev
 
-pixels_tries = sorted(evenements_par_pixel.keys())[:MAX_COURBES_AFFICHEES]
 
-for r_idx, c_idx in pixels_tries:
-  serie_ndvi = cube_ndvi[:, r_idx, c_idx]
-  valide = np.isfinite(serie_ndvi)
+def moyenne_locale(arr_ndvi, r, c, demi):
+    """Moyenne du NDVI dans la fenêtre centrée sur (r, c), NaN / NoData ignorés."""
+    h, w = arr_ndvi.shape
+    r0, c0 = max(r - demi, 0), max(c - demi, 0)
+    r1, c1 = min(r + demi + 1, h), min(c + demi + 1, w)
+    valeurs = arr_ndvi[r0:r1, c0:c1]
+    valeurs = valeurs[np.isfinite(valeurs)]
+    return float(valeurs.mean()) if valeurs.size else np.nan
 
-  if not np.any(valide):
-    continue
 
-  label_pix = f"Pixel ({r_idx}, {c_idx})"
+def _ndvi_aux_evenements(chemin_tif, ev):
+    """NDVI moyen (fenêtre locale) à la position de chaque événement, pour un .tif."""
+    resultat = np.full(len(ev), np.nan)
+    with rasterio.open(chemin_tif) as src:
+        crs = src.crs if src.crs is not None else CRS.from_epsg(P5_EPSG_DEFAUT_NDVI)
+        arr = src.read(1).astype(np.float32)
+        if src.nodata is not None:
+            arr[arr == src.nodata] = np.nan
+        arr[~np.isfinite(arr)] = np.nan
+        transform_tif, (h, w) = src.transform, src.shape
 
-  # Relie directement chaque valeur valide à la prochaine valeur valide
-  (ligne,) = ax.plot(
-      annees_arr[valide],
-      serie_ndvi[valide],
-      linewidth=1.6,
-      label=label_pix,
-  )
-  couleur_courbe = ligne.get_color()
+    demi = P5_TAILLE_FENETRE // 2
+    for epsg, groupe in ev.groupby("epsg"):
+        xs = [float(v) for v in groupe["x"]]
+        ys = [float(v) for v in groupe["y"]]
+        if CRS.from_epsg(int(epsg)) != crs:
+            xs, ys = warp_transform(CRS.from_epsg(int(epsg)), crs, xs, ys)
+        # Calcul direct (ligne, colonne) : ni rasterio.transform.rowcol ni l'inverse
+        # d'Affine (~), qui plantent selon les versions (bug des propriétés en cache).
+        ta, tb, tc, td, te, tf = (float(v) for v in tuple(transform_tif)[:6])
+        det = ta * te - tb * td
+        if det == 0:
+            raise ValueError(f"Transformation du raster non inversible : {chemin_tif}")
+        for i, x, y in zip(groupe.index, xs, ys):
+            if not (np.isfinite(x) and np.isfinite(y)):
+                continue
+            col_f = (te * (x - tc) - tb * (y - tf)) / det
+            row_f = (-td * (x - tc) + ta * (y - tf)) / det
+            r, c = int(np.floor(row_f)), int(np.floor(col_f))
+            if 0 <= r < h and 0 <= c < w:
+                resultat[ev.index.get_loc(i)] = moyenne_locale(arr, r, c, demi)
+    return resultat
 
-  # Points marquant chaque année d'événement sur la courbe
-  annees_ev = [
-      y for y in evenements_par_pixel[(r_idx, c_idx)] if y in annee_to_idx
-  ]
-  if annees_ev:
-    # Si l'année de l'événement est NaN, on interpole linéairement entre les valeurs valides voisines
-    # pour placer le point sur la ligne prolongée
-    val_ev = np.interp(annees_ev, annees_arr[valide], serie_ndvi[valide])
-    ax.scatter(
-        annees_ev,
-        val_ev,
-        color=couleur_courbe,
-        s=55,
-        zorder=5,
-        edgecolors="black",
-        linewidths=0.7,
-    )
 
-ax.set_title(
-    "Évolution de la moyenne locale du NDVI (1984–2024) et dates d'événements"
-)
-ax.set_xlabel("Année")
-ax.set_ylabel("Moyenne NDVI (voisinage)")
-ax.set_xlim(ANNEE_DEBUT, ANNEE_FIN)
-ax.grid(True, linestyle="--", alpha=0.4)
+def _tracer_ndvi_par_lieu(lieux, ndvi, annees, ev, chemin_png=None):
+    """
+    Un graphique par bassin (Ossau, Mauléon), dans une même figure : une courbe de NDVI par
+    localisation (pixel touché + alentour proche) en fonction du temps, avec un point sur la
+    courbe pour CHAQUE événement de cette localisation (à l'année de l'événement).
+    """
+    bassins = [b for b in P5_NOMS_BASSINS.values() if (lieux["bassin"] == b).any()]
+    fig, axes = plt.subplots(len(bassins), 1, figsize=(12, 5 * len(bassins)), sharex=True, squeeze=False)
+    annees_arr = np.array(annees, dtype=float)
+    for ax, bassin in zip(axes[:, 0], bassins):
+        idx_lieux = lieux.index[lieux["bassin"] == bassin]
+        for k, i in enumerate(idx_lieux):
+            couleur = plt.cm.tab20(k % 20)
+            serie = ndvi[i]
+            ok = np.isfinite(serie)
+            if ok.sum() == 0:
+                continue
+            ax.plot(annees_arr[ok], serie[ok], "-", lw=0.8, alpha=0.6, color=couleur)
+            # un point par événement de cette localisation (léger décalage si plusieurs la même année)
+            evts = ev[ev["id_lieu"] == lieux.loc[i, "id_lieu"]].sort_values("annee")
+            deja = {}
+            for a in evts["annee"]:
+                n = deja.get(a, 0)
+                deja[a] = n + 1
+                y_evt = float(np.interp(a, annees_arr[ok], serie[ok]))
+                ax.scatter([a + 0.15 * n], [y_evt], s=22, color=couleur, edgecolor="k",
+                           linewidth=0.5, zorder=3)
+        n_evt = int((ev["bassin"] == bassin).sum())
+        ax.set_title(f"{bassin} : {len(idx_lieux)} localisations, {n_evt} événements "
+                     f"(une courbe par localisation, un point par événement)")
+        ax.set_ylabel(f"NDVI (pixel + alentour, fenêtre {P5_TAILLE_FENETRE}x{P5_TAILLE_FENETRE})")
+        ax.grid(alpha=0.3)
+    axes[-1, 0].set_xlabel("Année")
+    fig.tight_layout()
+    if chemin_png:
+        fig.savefig(chemin_png, dpi=200)
+    if P5_AFFICHER_FIGURES:
+        plt.show()
+    plt.close(fig)
 
-if len(pixels_tries) <= 15:
-  ax.legend(loc="best", fontsize=8)
 
-plt.tight_layout()
-plt.show()
+def programme5_ndvi_evenements():
+    # Plusieurs .tif possibles par année (ex. un pour Ossau, un pour Mauléon) : tous sont gardés
+    fichiers_par_annee = {}
+    for f in sorted(P5_DOSSIER_TIF.glob("*.tif")):
+        annee = extraire_annee(f.name)
+        if annee is not None:
+            fichiers_par_annee.setdefault(annee, []).append(f)
+    if not fichiers_par_annee:
+        raise RuntimeError(f"Aucun .tif de {ANNEE_DEBUT} à {ANNEE_FIN} trouvé dans {P5_DOSSIER_TIF}.")
+    annees = sorted(fichiers_par_annee)
+    print(f"{sum(len(v) for v in fichiers_par_annee.values())} fichiers .tif NDVI, "
+          f"{max(len(v) for v in fichiers_par_annee.values())} par année au maximum.")
+
+    print("Lecture des événements (dossiers 64 et ONF réunis)...")
+    ev = charger_evenements()
+    # Seuls les bassins traités (Ossau, Mauléon) sont conservés
+    ev = ev[ev["bassin"].isin(P5_NOMS_BASSINS.values())].reset_index(drop=True)
+
+    # Une localisation = une courbe ; ses événements (tous dossiers confondus) sont ses points
+    lieux = ev[["bassin", "x", "y", "epsg"]].drop_duplicates().reset_index(drop=True)
+    lieux["id_lieu"] = lieux.index
+    ev = ev.merge(lieux, on=["bassin", "x", "y", "epsg"], how="left")
+    print(f"{len(ev)} événements sur {len(lieux)} localisations : "
+          f"{ev.groupby('bassin').size().to_dict()}")
+
+    ndvi = np.full((len(lieux), len(annees)), np.nan)
+    for j, annee in enumerate(annees):
+        print(f"NDVI {annee}...")
+        # Chaque .tif de l'année renseigne les localisations qu'il couvre et que les précédents
+        # ne couvraient pas (le raster d'Ossau ne couvre pas Mauléon, et inversement).
+        col = np.full(len(lieux), np.nan)
+        for f in fichiers_par_annee[annee]:
+            manquants = lieux[np.isnan(col)]
+            if manquants.empty:
+                break
+            valeurs = _ndvi_aux_evenements(f, manquants)
+            col[manquants.index] = valeurs
+        ndvi[:, j] = col
+
+    for b in P5_NOMS_BASSINS.values():
+        m = (lieux["bassin"] == b).to_numpy()
+        if m.any() and not np.isfinite(ndvi[m]).any():
+            print(f"ATTENTION : aucune valeur NDVI pour {b} ({int(m.sum())} localisations) : "
+                  f"les .tif de {P5_DOSSIER_TIF} ne couvrent pas ce bassin ou sont dans un autre CRS.")
+
+    P5_DOSSIER_SORTIE.mkdir(parents=True, exist_ok=True)
+    table = pd.concat([lieux, pd.DataFrame(ndvi, columns=[f"ndvi_{a}" for a in annees])], axis=1)
+    table.insert(5, "n_evenements", ev.groupby("id_lieu").size().reindex(lieux["id_lieu"]).to_numpy())
+    table.to_csv(P5_DOSSIER_SORTIE / "ndvi_par_localisation.csv", sep=";", decimal=",",
+                 index=False, encoding="utf-8-sig")
+    ev[["id_lieu", "id_source", "bassin", "annee", "x", "y", "epsg", "source"]].to_csv(
+        P5_DOSSIER_SORTIE / "evenements_retenus.csv", sep=";", decimal=",",
+        index=False, encoding="utf-8-sig")
+    print(f"Résultats enregistrés dans {P5_DOSSIER_SORTIE}")
+
+    _tracer_ndvi_par_lieu(lieux, ndvi, annees, ev, P5_DOSSIER_SORTIE / "ndvi_evenements_par_localisation.png")
+    return table
+
+
+
+# 7. EXÉCUTION À LA SUITE
+
+if __name__ == "__main__":
+    if EXECUTER[1]:
+        sorties_p1 = programme1_separer_zones()
+    if EXECUTER[2]:
+        tableaux = programme2_graphiques()
+    if EXECUTER[3]:
+        cartes_changement, transitions_detaillees = programme3_cartes_changement()
+    if EXECUTER[4]:
+        matrices_confusion = programme4_matrice_confusion()
+    if EXECUTER[5]:
+        table_ndvi_evenements = programme5_ndvi_evenements()
