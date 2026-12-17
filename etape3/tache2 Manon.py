@@ -11,7 +11,7 @@ from rasterio.crs import CRS
 from rasterio.features import geometry_mask, rasterize
 from rasterio.transform import array_bounds
 from rasterio.warp import Resampling, reproject, transform as warp_transform
-from scipy.ndimage import binary_closing, distance_transform_edt
+from scipy.ndimage import binary_closing, binary_opening, distance_transform_edt, gaussian_filter
 
 
 def _reparer_affine():
@@ -34,7 +34,7 @@ _reparer_affine()
 
 # 1. PARAMÈTRES
 
-EXECUTER = {1: False, 2: True, 3: True, 4: True, 5: True}
+EXECUTER = {1: True, 2: True, 3: True, 4: True, 5: True}
 EPSG_DEFAUT_L93 = 2154
 
 # ---------- Programme 1 : fond de vallée / versants ----------
@@ -46,7 +46,17 @@ P1_MNT_PAR_MOT_CLE = {
     "saison": P1_DOSSIER_MNT / "DEM_Saison_Mauleon_L93.tif",
 }
 P1_RGB_EAU = (0, 110, 255)
-P1_FACTEUR_SEUIL_PENTE = 1.0
+# Séparation fond de vallée / versants : pente locale + altitude relative (au-dessus du cours d'eau)
+# Un pixel est « fond de vallée » si pente <= seuil_pente ET hauteur au-dessus du cours d'eau <= seuil_alt.
+# Seuils à régler par bassin (le print de séparer_zones_vallee donne la part de fond obtenue).
+P1_SEUILS_PAR_MOT_CLE = {
+    "ossau":  {"pente_deg": 8.0, "alt_rel_m": 30.0},   # vallée large
+    "saison": {"pente_deg": 8.0, "alt_rel_m": 30.0},   # Mauléon : vallée plus encaissée, à ajuster
+}
+P1_SEUILS_DEFAUT = {"pente_deg": 8.0, "alt_rel_m": 30.0}
+P1_LISSAGE_MNT_SIGMA = 1.0        # lissage gaussien du MNT (pixels) avant calcul de la pente, 0 = désactivé
+P1_ALT_MAX_EAU_M = 150.0          # pixels « Eau » situés à plus de X m au-dessus du point le plus bas du bassin = ignorés (neige, ombres, lacs d'altitude)
+P1_NETTOYAGE_FOND = True          # ouverture morphologique 3x3 pour retirer le « poivre et sel »
 P1_RGB_EN_FLOAT32_NAN = True
 P1_SAUVEGARDER_PNG = True
 P1_SAUVEGARDER_PNG_DANS_DOSSIER_ENTREE = True
@@ -270,6 +280,9 @@ def charger_mnt_aligne(chemin_mnt, profil_ref, cache_mnt=None):
 def extraire_masque_cours_eau(grille_rgb, mnt, masque_bassin, rgb_eau):
     """Pixels « Eau » du bassin, sinon 5 % des points les plus bas du MNT."""
     masque_eau = masque_bassin & np.all(grille_rgb == np.array(rgb_eau, dtype=np.uint8), axis=2)
+    if P1_ALT_MAX_EAU_M is not None and masque_bassin.any():
+        alt_min_bassin = np.nanmin(mnt[masque_bassin])
+        masque_eau &= np.nan_to_num(mnt, nan=np.inf) <= alt_min_bassin + P1_ALT_MAX_EAU_M
     if np.count_nonzero(masque_eau) >= 2:
         return binary_closing(masque_eau, structure=np.ones((3, 3), dtype=bool)) & masque_bassin
 
@@ -277,30 +290,34 @@ def extraire_masque_cours_eau(grille_rgb, mnt, masque_bassin, rgb_eau):
     return masque_bassin & (mnt <= seuil_bas)
 
 
-def calculer_pente_reference_lit(mnt, masque_cours_eau, resolution_m):
-    """Pente longitudinale moyenne du lit (dénivelé / longueur estimée), 1 % par défaut."""
-    altitudes = mnt[masque_cours_eau]
-    altitudes = altitudes[np.isfinite(altitudes)]
-    if altitudes.size >= 2:
-        longueur_m = max(altitudes.size * resolution_m, resolution_m)
-        pente = float(altitudes.max() - altitudes.min()) / longueur_m
-        return pente if pente > 0 else 0.01
-    return 0.01
-
-
 def separer_zones_vallee(grille_rgb, mnt, masque_bassin, masque_cours_eau, resolution_m,
-                         facteur_seuil_pente=1.0):
-    """Retourne (grille fond de vallée RGB, grille versants RGB)."""
-    pente_lit_ref = calculer_pente_reference_lit(mnt, masque_cours_eau, resolution_m)
-    seuil_pente = min(pente_lit_ref * facteur_seuil_pente, 0.30)
+                         seuil_pente_deg=8.0, seuil_alt_rel_m=30.0):
+    """Retourne (grille fond de vallée RGB, grille versants RGB).
 
-    distances_px, indices = distance_transform_edt(~masque_cours_eau, return_indices=True)
-    distance_m = distances_px * resolution_m
-    denivele = np.maximum(0.0, mnt - mnt[indices[0], indices[1]])
-    pente_transversale = np.divide(denivele, distance_m, out=np.zeros_like(denivele), where=distance_m > 0)
+    Fond de vallée : pente locale <= seuil_pente_deg ET altitude relative <= seuil_alt_rel_m.
+    Versant : tout le reste du bassin.
+    """
+    # Pente locale (degrés) sur un MNT éventuellement lissé
+    mnt_pente = np.where(np.isfinite(mnt), mnt, np.nanmean(mnt[masque_bassin]))
+    if P1_LISSAGE_MNT_SIGMA and P1_LISSAGE_MNT_SIGMA > 0:
+        mnt_pente = gaussian_filter(mnt_pente, P1_LISSAGE_MNT_SIGMA)
+    dy, dx = np.gradient(mnt_pente, resolution_m)
+    pente_deg = np.degrees(np.arctan(np.hypot(dx, dy)))
 
-    masque_fond = masque_bassin & (pente_transversale <= seuil_pente)
+    # Altitude relative : hauteur au-dessus du pixel de cours d'eau le plus proche
+    _, indices = distance_transform_edt(~masque_cours_eau, return_indices=True)
+    alt_relative = mnt - mnt[indices[0], indices[1]]
+
+    masque_fond = masque_bassin & (pente_deg <= seuil_pente_deg) & (alt_relative <= seuil_alt_rel_m)
+    if P1_NETTOYAGE_FOND:
+        masque_fond = binary_opening(masque_fond, structure=np.ones((3, 3), dtype=bool)) & masque_bassin
     masque_versant = masque_bassin & ~masque_fond
+
+    nb_bassin = max(int(masque_bassin.sum()), 1)
+    print(f"  seuils : pente <= {seuil_pente_deg}° et alt. relative <= {seuil_alt_rel_m} m"
+          f" | fond : {100 * masque_fond.sum() / nb_bassin:.1f} % du bassin"
+          f" | pente médiane : {np.nanmedian(pente_deg[masque_bassin]):.1f}°"
+          f" | pixels d'eau : {int(masque_cours_eau.sum())}")
 
     return grille_rgb * masque_fond[..., None], grille_rgb * masque_versant[..., None]
 
@@ -349,7 +366,7 @@ def sauvegarder_png_fond_versant(grille_fond_rgb, grille_versant_rgb, masque_bas
         plt.close(fig)
 
 
-def traiter_fichier_tif(chemin_classes, chemin_mnt, cache_mnt=None):
+def traiter_fichier_tif(chemin_classes, chemin_mnt, cache_mnt=None, seuils=None):
     """Produit 2 grilles RGB (.tif) + image PNG séparant fond de vallée et versants."""
     grille_rgb, profil_ref, resolution_m = charger_grille_rgb(chemin_classes)
     mnt = charger_mnt_aligne(chemin_mnt, profil_ref, cache_mnt=cache_mnt)
@@ -358,8 +375,11 @@ def traiter_fichier_tif(chemin_classes, chemin_mnt, cache_mnt=None):
         raise ValueError(f"Le MNT {chemin_mnt.name} ne recouvre pas {chemin_classes.name}.")
 
     masque_cours_eau = extraire_masque_cours_eau(grille_rgb, mnt, masque_bassin, P1_RGB_EAU)
+    seuils = seuils or P1_SEUILS_DEFAUT
+    print(f"[{chemin_classes.name}]")
     grille_fond, grille_versant = separer_zones_vallee(
-        grille_rgb, mnt, masque_bassin, masque_cours_eau, resolution_m, P1_FACTEUR_SEUIL_PENTE
+        grille_rgb, mnt, masque_bassin, masque_cours_eau, resolution_m,
+        seuil_pente_deg=seuils["pente_deg"], seuil_alt_rel_m=seuils["alt_rel_m"]
     )
 
     stem = chemin_classes.stem
@@ -395,10 +415,13 @@ def programme1_separer_zones():
         nom = fichier.stem.lower()
         if nom.endswith("_fond_vallee_rgb") or nom.endswith("_versants_rgb"):
             continue
-        mnt_choisi = next((mnt for mot, mnt in P1_MNT_PAR_MOT_CLE.items() if mot in nom), None)
-        if mnt_choisi is None:
+        mot_choisi = next((mot for mot in P1_MNT_PAR_MOT_CLE if mot in nom), None)
+        if mot_choisi is None:
             continue
-        sorties_par_carte[fichier.stem] = traiter_fichier_tif(fichier, mnt_choisi, cache_mnt=cache_mnt)
+        sorties_par_carte[fichier.stem] = traiter_fichier_tif(
+            fichier, P1_MNT_PAR_MOT_CLE[mot_choisi], cache_mnt=cache_mnt,
+            seuils=P1_SEUILS_PAR_MOT_CLE.get(mot_choisi, P1_SEUILS_DEFAUT),
+        )
     return sorties_par_carte
 
 
